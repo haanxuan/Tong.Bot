@@ -52,6 +52,18 @@ async fn reverse_connection(
     .unwrap()
 }
 
+async fn next_event<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&frame.into_text().unwrap()).unwrap()
+}
+
 async fn check_offline<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -64,12 +76,7 @@ where
         ))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let reply: Value = serde_json::from_str(&reply.into_text().unwrap()).unwrap();
+    let reply = next_event(socket).await;
     assert_eq!(reply["echo"], "offline");
     assert_eq!(reply["data"]["online"], false);
 }
@@ -127,26 +134,8 @@ async fn transports_survive_qq_disconnects_and_do_not_replay_before_activation()
         .unwrap()
         .unwrap();
     drop(post);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), reverse.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_text()
-            .unwrap()
-            .contains("online")
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), forward.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_text()
-            .unwrap()
-            .contains("online")
-    );
+    assert_eq!(next_event(&mut reverse).await["online"], true);
+    assert_eq!(next_event(&mut forward).await["online"], true);
 
     let first = adapter.running.as_ref().unwrap().stats.clone();
     adapter.reconcile(&app, &record, Some(1)).await;
@@ -163,6 +152,14 @@ async fn transports_survive_qq_disconnects_and_do_not_replay_before_activation()
         &adapter.running.as_ref().unwrap().stats
     ));
     no_connection(&reverse_listener).await;
+    // 只订阅 notice 的连接在 QQ 离线后仍可接收通知，空子类型必须原样传递。
+    let notice = json!({
+        "post_type": "notice", "notice_type": "bot_offline", "sub_type": "",
+        "self_id": 12345678, "tag": "账号下线", "message": "与 QQ 服务器的连接已断开"
+    });
+    events.publish_onebot(&record.uin, notice.clone());
+    assert_eq!(next_event(&mut reverse).await, notice);
+    assert_eq!(next_event(&mut forward).await, notice);
     check_offline(&mut reverse).await;
     check_offline(&mut forward).await;
     // Explicit disabling still closes sockets and releases listeners.

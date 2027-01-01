@@ -185,14 +185,15 @@ async fn http_meta_filter_and_slow_receiver_do_not_block_shutdown() {
     let worker = tokio::spawn(report(ep.clone()));
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(rx.try_recv().is_err());
+    let notice = json!({
+        "post_type": "notice", "notice_type": "bot_offline", "sub_type": "",
+        "self_id": 12345678, "tag": "账号下线", "message": "QQ 账号被强制下线"
+    });
     ep.app
         .events
         .scoped(&ep.record.id.to_string())
-        .publish_onebot(
-            &ep.record.uin,
-            json!({"post_type":"notice","self_id":12345678}),
-        );
-    assert_eq!(receive(&mut rx).await["post_type"], "notice");
+        .publish_onebot(&ep.record.uin, notice.clone());
+    assert_eq!(receive(&mut rx).await, notice);
     ep.stop.cancel();
     worker.await.unwrap();
     assert!(rx.try_recv().is_err(), "filtered meta includes disable");

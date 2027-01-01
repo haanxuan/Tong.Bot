@@ -464,6 +464,33 @@ impl Account {
         data["uin"] = json!(self.expected_uin.read().unwrap().clone());
         self.events.publish("account", data);
     }
+    fn publish_offline_notice(&self, uin: &str, code: &'static str) {
+        let reason = match code {
+            "ACCOUNT_KICKED" => "QQ 账号被强制下线，请检查手机 QQ 的登录设备",
+            "CONNECTION_CLOSED" => "与 QQ 服务器的连接已断开",
+            "CONNECT_TIMEOUT" | "REQUEST_TIMEOUT" => "与 QQ 服务器通信超时",
+            "HEARTBEAT_REJECTED" => "QQ 服务器拒绝了账号心跳",
+            "SSO_AUTHENTICATION_MISMATCH" | "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => {
+                "登录态验证失败，请重新扫码登录"
+            }
+            "SIGNING_ACCOUNT_REVOKED" => "账号的签名授权已被撤销",
+            _ => "账号连接异常中断",
+        };
+        // TRSS 按子类型拼接事件名，显式空串才能同时匹配 system.offline. 和 system.offline。
+        self.events.publish_onebot(
+            uin,
+            json!({
+                "time": core::clock_micros().unwrap_or(0) / 1_000_000,
+                "self_id": uin.parse::<u64>().expect("已验证的 QQ 号"),
+                "post_type": "notice",
+                "notice_type": "bot_offline",
+                "sub_type": "",
+                "tag": "账号下线",
+                "message": format!("{reason}（{code}）"),
+                "code": code,
+            }),
+        );
+    }
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         self.start_mode(StartMode::Restore).await
     }
@@ -1129,17 +1156,24 @@ impl Account {
                     saved_unverified,
                 )
                 .await;
-            // A completed connection cannot authorize HTTP operations while the
-            // owner waits to reconnect. The last heartbeat belongs to that socket.
-            {
+            // 记录本次连接是否已验证上线。超时后 online_now() 可能已经为假，
+            // 但仍需通知首次断开；后续未成功上线的重试不会再次触发。
+            let was_online = {
                 let mut s = self.status.lock().unwrap();
-                s.online = false;
                 s.token_ready = false;
                 s.registered = false;
                 s.verified_at = None;
-            }
+                std::mem::take(&mut s.online)
+            };
             if cancel.is_cancelled() {
                 return Ok(());
+            }
+            if was_online {
+                let code = result
+                    .as_ref()
+                    .err()
+                    .map_or("CONNECTION_CLOSED", |e| e.code);
+                self.publish_offline_notice(&session.uin, code);
             }
             match result {
                 Ok(()) => return Ok(()),

@@ -302,6 +302,7 @@ async fn saved_case(case: Case) {
         }
         commands
     });
+    let mut notices = account.events.onebot_events(&fixture::UIN.to_string());
     account.start().await.unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -336,6 +337,27 @@ async fn saved_case(case: Case) {
     })
     .await
     .unwrap_or_else(|_| panic!("{case:?}: account did not finish"));
+    // 只有已上线后被踢或断网才通知。重连注册失败不应覆盖首次掉线原因或重复上报。
+    if matches!(case, Case::KickedAfterOnline | Case::ReconnectRejected) {
+        let notice = notices.try_recv().expect("缺少掉线通知");
+        assert_eq!(notice["post_type"], "notice");
+        assert_eq!(notice["notice_type"], "bot_offline");
+        assert_eq!(notice["sub_type"], "", "TRSS 需要显式空子类型");
+        assert_eq!(notice["self_id"], fixture::UIN);
+        assert!(notice["time"].as_u64().unwrap() > 0);
+        assert_eq!(notice["tag"], "账号下线");
+        let (code, reason) = if case == Case::KickedAfterOnline {
+            ("ACCOUNT_KICKED", "强制下线")
+        } else {
+            ("CONNECTION_CLOSED", "连接已断开")
+        };
+        assert_eq!(notice["code"], code);
+        assert!(notice["message"].as_str().unwrap().contains(reason));
+    }
+    assert!(
+        notices.is_empty(),
+        "{case:?}：重复告警或未上线、主动停止误报"
+    );
     let commands = tokio::time::timeout(Duration::from_secs(2), peer)
         .await
         .unwrap()

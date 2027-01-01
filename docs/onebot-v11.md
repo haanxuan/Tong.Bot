@@ -71,6 +71,27 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 连接第一次启动仍等待实例确认登录，避免扫码前用未知身份拨号。启动后 QQ 掉线、停止或重连不关闭已启用连接；心跳持续报告 `online=false`，状态变化额外触发心跳（事件唤醒，1 秒轮询兜底）。接收端缓慢或网络不可达时不能保证立即送达；WS 自身断开时应用也应判定失联。配置停用/删除/轮换、账号删除/迁移/身份更换及服务关闭才撤销连接。进程重启后仍等待确认登录，不假定历史账号在线、不重放历史事件。元事件遵循 `event_types` 过滤。
 
+#### TRSS-Yunzai 掉线通知（Tong 扩展）
+
+已确认上线的 QQ 连接异常结束时，Tong 额外发布一次 `bot_offline` 通知。WS 和 HTTP POST 通过 `event_types` 中的 `notice` 接收（默认启用），无需订阅心跳才能收到通知。例如：
+
+```json
+{
+  "time": 1800000000,
+  "self_id": 12345678,
+  "post_type": "notice",
+  "notice_type": "bot_offline",
+  "sub_type": "",
+  "tag": "账号下线",
+  "message": "QQ 账号被强制下线，请检查手机 QQ 的登录设备（ACCOUNT_KICKED）",
+  "code": "ACCOUNT_KICKED"
+}
+```
+
+- `code` 标识首次断开的原因，如 `ACCOUNT_KICKED`（被踢）或 `CONNECTION_CLOSED`（连接断开）。断开时即通知，不等待自动重连耗尽；连续重试失败不重复通知，重新上线后再次断开会再次通知。
+- 首次登录失败、未上线时等待验证、主动停止或退出、仅 OneBot 传输断开均不触发此通知。它不替代 `status.online`，也不重放；需要判断当前状态时用心跳或 `get_status`。
+- `sub_type` 固定为空字符串，以兼容 TRSS 的 `system.offline.` 和 `system.offline`。插件只需监听其中一个，建议使用后者。发送群告警时请使用另一个仍在线且在目标群内的账号。
+
 ### HTTP POST 快速操作
 
 成功的 2xx 响应可返回 JSON 对象，`Content-Type` 不强制。消息支持 `reply/auto_escape/at_sender/delete/kick/ban/ban_duration`；请求支持显式 `approve` 及对应 `remark/reason`。204、空响应、空对象不操作；非 2xx、非法 JSON 或非对象不执行。响应体最多 12 MiB；操作复用 `.handle_quick_operation` 身份校验和部分失败语义，失败不重放事件。HTTP `disable` 停用时尝试一次，最多额外等待 2 秒，强杀进程无法保证投递。

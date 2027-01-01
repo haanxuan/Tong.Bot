@@ -571,6 +571,7 @@ async fn online_restart(mode: Restart) {
             }
         }
     });
+    let mut notices = account.events.onebot_events(&fixture::UIN.to_string());
     account.start().await.unwrap();
     wait_for(&account, true).await;
     for cycle in 0..if mode == Restart::Business { 2 } else { 1 } {
@@ -632,6 +633,9 @@ async fn online_restart(mode: Restart) {
         .expect("automatic recovery deadline");
         assert!(f.state.lock().unwrap().health_errors.is_empty());
         assert!(account.status().await.token_ready);
+        // 每次恢复前只上报一次，下一轮成功上线后再次断开仍要通知。
+        assert_eq!(notices.try_recv().unwrap()["notice_type"], "bot_offline");
+        assert!(notices.is_empty(), "{mode:?}：第 {cycle} 轮重复告警");
         account.request(sso::SEND.into(), u(1, 1)).await.unwrap();
     }
     account.stop().await.unwrap();
