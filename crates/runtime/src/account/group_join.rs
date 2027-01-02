@@ -11,19 +11,31 @@ use futures_util::{
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 
 const MAX_PENDING: usize = 64;
 const MAX_QUERIES: usize = 4;
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
+type Budget = Option<OwnedSemaphorePermit>;
+type Member = (Notification, Budget);
 struct Batch {
-    notices: Vec<Notification>,
+    notices: Vec<Member>,
     cancel: AbortHandle,
 }
 
-type Lookup<'a> = Abortable<BoxFuture<'a, (String, Result<()>)>>;
+pub(super) enum Prepared {
+    Done(Option<Value>),
+    Missing(Notification, Budget),
+}
+
+type Lookup<'a> = Abortable<BoxFuture<'a, (String, Result<Option<u32>>)>>;
+pub(super) type Events = Vec<Result<Option<Value>>>;
+pub(super) type Commit = BoxFuture<'static, Events>;
 
 pub(super) struct Pending<'a> {
     account: &'a Account,
@@ -62,14 +74,14 @@ impl<'a> Pending<'a> {
     pub(super) fn pending_for(&self, group: u32) -> bool {
         self.waiting
             .values()
-            .any(|batch| batch.notices.iter().any(|n| n.group == group))
+            .any(|batch| batch.notices.iter().any(|(n, _)| n.group == group))
     }
 
     pub(super) fn cancel_departed(&mut self, n: &Notification) {
         if n.kind == "group_decrease"
             && let Some(batch) = self.waiting.get_mut(&n.member)
         {
-            batch.notices.retain(|join| join.group != n.group);
+            batch.notices.retain(|(join, _)| join.group != n.group);
             if batch.notices.is_empty() {
                 batch.cancel.abort();
                 self.waiting.remove(&n.member);
@@ -77,17 +89,45 @@ impl<'a> Pending<'a> {
         }
     }
 
-    pub(super) fn handle(&mut self, n: Notification) -> Result<Option<Value>> {
-        self.cancel_departed(&n);
-        if n.kind != "group_increase" || n.member == self.own_uid {
-            return messages::notify(&self.store.root, self.owner, self.own_uid, n);
-        }
-        if let Some(batch) = self.waiting.get(&n.member) {
-            if batch.notices.iter().any(|join| join.identity == n.identity) {
-                return Ok(None);
+    // 仅在本地查不到成员时才转交补查；排空旧连接时不再发起请求。
+    pub(super) fn prepare(
+        &self,
+        n: Notification,
+        budget: Budget,
+        draining: bool,
+    ) -> BoxFuture<'static, Result<Prepared>> {
+        let (store, owner, own_uid) = (
+            self.store.clone(),
+            self.owner.to_owned(),
+            self.own_uid.to_owned(),
+        );
+        messages::run(store.root.clone(), move |root| {
+            let _store = store;
+            if !draining
+                && n.kind == "group_increase"
+                && n.member != own_uid
+                && messages::uin_for(root, &n.member)?.is_none()
+            {
+                return Ok(Prepared::Missing(n, budget));
             }
-        } else if messages::uin_for(&self.store.root, &n.member)?.is_some() {
-            return messages::notify(&self.store.root, self.owner, self.own_uid, n);
+            let _budget = budget;
+            messages::notify(root, &owner, &own_uid, n).map(Prepared::Done)
+        })
+        .boxed()
+    }
+
+    pub(super) fn accept(&mut self, prepared: Prepared) -> Result<Option<Value>> {
+        let (n, budget) = match prepared {
+            Prepared::Done(event) => return Ok(event),
+            Prepared::Missing(n, budget) => (n, budget),
+        };
+        if self.waiting.get(&n.member).is_some_and(|batch| {
+            batch
+                .notices
+                .iter()
+                .any(|(join, _)| join.identity == n.identity)
+        }) {
+            return Ok(None);
         }
 
         // 补查单独限流，突发入群不能堵住后续收包、退群通知和 ACK。
@@ -97,7 +137,7 @@ impl<'a> Pending<'a> {
             });
         }
         if let Some(batch) = self.waiting.get_mut(&n.member) {
-            batch.notices.push(n);
+            batch.notices.push((n, budget));
             return Ok(None);
         }
         let uid = n.member.clone();
@@ -112,7 +152,7 @@ impl<'a> Pending<'a> {
         self.waiting.insert(
             n.member.clone(),
             Batch {
-                notices: vec![n],
+                notices: vec![(n, budget)],
                 cancel,
             },
         );
@@ -120,17 +160,45 @@ impl<'a> Pending<'a> {
         Ok(None)
     }
 
-    pub(super) async fn finish_next(&mut self) -> Option<()> {
+    // 只在这里移交批次，不在可被外层 select 取消的等待中提交或发布。
+    pub(super) async fn next_batch(&mut self) -> Option<(usize, Commit)> {
         let Ok((uid, resolved)) = self.lookups.next().await? else {
             // 取消后可能已有同一 UID 的新入群，不能移除新批次。
-            return Some(());
+            return Some((0, Box::pin(async { Vec::new() })));
         };
         let batch = self.waiting.remove(&uid)?;
-        for n in batch.notices {
-            // 仅身份确认后，才通过原通知路径做持久化去重并发布。
-            let event = resolved
-                .clone()
-                .and_then(|()| messages::notify(&self.store.root, self.owner, self.own_uid, n));
+        let count = batch.notices.len();
+        let (store, owner, own_uid) = (
+            self.store.clone(),
+            self.owner.to_owned(),
+            self.own_uid.to_owned(),
+        );
+        let commit = async move {
+            let result = match resolved {
+                Err(error) => Err(error),
+                Ok(uin) => {
+                    messages::run(store.root.clone(), move |root| {
+                        // 补查本身只读；身份写入与通知共用收件箱的串行提交出口。
+                        let _store = store;
+                        if let Some(uin) = uin {
+                            messages::remember_identity(root, &uid, uin)?;
+                        }
+                        Ok(batch
+                            .notices
+                            .into_iter()
+                            .map(|(n, _budget)| messages::notify(root, &owner, &own_uid, n))
+                            .collect())
+                    })
+                    .await
+                }
+            };
+            result.unwrap_or_else(|e| vec![Err(e); count])
+        };
+        Some((count, commit.boxed()))
+    }
+
+    pub(super) fn publish(&self, events: Events) {
+        for event in events {
             match event {
                 Ok(Some(event)) => self.account.events.publish_onebot(self.owner, event),
                 Ok(None) => {}
@@ -140,7 +208,6 @@ impl<'a> Pending<'a> {
                 ),
             }
         }
-        Some(())
     }
 }
 
@@ -174,7 +241,21 @@ fn retryable(code: &str) -> bool {
     )
 }
 
-async fn resolve(account: &Account, store: &Store, slots: &Semaphore, uid: &str) -> Result<()> {
+async fn known(store: &Store, uid: &str) -> Result<bool> {
+    let (store, uid) = (store.clone(), uid.to_owned());
+    messages::run(store.root.clone(), move |root| {
+        let _store = store;
+        Ok(messages::uin_for(root, &uid)?.is_some())
+    })
+    .await
+}
+
+async fn resolve(
+    account: &Account,
+    store: &Store,
+    slots: &Semaphore,
+    uid: &str,
+) -> Result<Option<u32>> {
     let mut backoff = [250, 1000].into_iter();
     loop {
         // 本地排队不消耗请求次数，退避和写缓存也不占并发名额。
@@ -182,8 +263,8 @@ async fn resolve(account: &Account, store: &Store, slots: &Semaphore, uid: &str)
             Ok(permit) => permit,
             Err(_) => {
                 let queued = timeout(QUEUE_TIMEOUT, slots.acquire()).await;
-                if messages::uin_for(&store.root, uid)?.is_some() {
-                    return Ok(());
+                if known(store, uid).await? {
+                    return Ok(None);
                 }
                 queued
                     .map_err(|_| Error {
@@ -195,15 +276,7 @@ async fn resolve(account: &Account, store: &Store, slots: &Semaphore, uid: &str)
         let result = query(account, uid).await;
         drop(permit);
         let error = match result {
-            Ok(uin) => {
-                let uid = uid.to_owned();
-                let held_store = store.clone();
-                return messages::run(store.root.clone(), move |root| {
-                    let _store = held_store;
-                    messages::remember_identity(root, &uid, uin)
-                })
-                .await;
-            }
+            Ok(uin) => return Ok(Some(uin)),
             Err(e) if retryable(e.code) => e,
             Err(e) => return Err(e),
         };
@@ -212,8 +285,8 @@ async fn resolve(account: &Account, store: &Store, slots: &Semaphore, uid: &str)
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         // 等待期间可能已从成员发言学到映射，最后一次失败也要复查。
-        if messages::uin_for(&store.root, uid)?.is_some() {
-            return Ok(());
+        if known(store, uid).await? {
+            return Ok(None);
         }
         if delay.is_none() {
             return Err(error);

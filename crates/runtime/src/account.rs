@@ -1574,53 +1574,57 @@ impl Account {
                         let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
                             use crate::core::message::PushNotification;
                             match core::interactions::decode(&raw,s.uin.parse().expect("validated owner")) {
-                                Ok(Some(core::interactions::Notice::Ptt(result)))=>{let _=self.owner_pushes.send((generation,OwnerPush::Transcription(result)));Ok(None)},
-                                Ok(Some(core::interactions::Notice::Poke(p)))=>crate::messages::poke(&store.root,s.uin.parse().unwrap(),&uid,p),
-                                Ok(Some(core::interactions::Notice::Reaction(r)))=>crate::messages::reaction(&store.root,s.uin.parse().unwrap(),&uid,r),
+                                Ok(Some(core::interactions::Notice::Ptt(result)))=>{let _=self.owner_pushes.send((generation,OwnerPush::Transcription(result)));Ok(())},
+                                Ok(Some(core::interactions::Notice::Poke(p)))=>{
+                                    inbox.event(inbox::Event::Poke(p), push.budget, &raw);
+                                    Ok(())
+                                },
+                                Ok(Some(core::interactions::Notice::Reaction(r)))=>{
+                                    inbox.event(inbox::Event::Reaction(r), push.budget, &raw);
+                                    Ok(())
+                                },
                                 Err(error)=>Err(error),
                                 Ok(None)=>match core::message::notification(&raw) {
                                 Ok(Some(PushNotification::OnlineDevices(devices))) => {
                                     self.status.lock().unwrap().online_devices = Some(devices);
-                                    Ok(None)
+                                    Ok(())
                                 }
-                                Ok(Some(PushNotification::FriendRequest(request))) =>
-                                    crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
+                                Ok(Some(PushNotification::FriendRequest(request))) => {
+                                    inbox.event(inbox::Event::Friend(request), push.budget, &raw);
+                                    Ok(())
+                                },
                                 Ok(Some(PushNotification::Group(n))) => {
                                     if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease") {
                                         let _ = self.roster_changes.send(crate::roster::Change::Group(n.group));
                                         inbox.notice(n, push.budget);
-                                        Ok(None)
                                     } else {
-                                        crate::messages::notify(&store.root, &s.uin, &uid, n)
+                                        inbox.event(inbox::Event::Group(n), push.budget, &raw);
                                     }
+                                    Ok(())
                                 },
                                 Ok(Some(PushNotification::RosterChanged(operations))) => {
                                     if operations.iter().any(|&op| op != 214) {
                                         let _ = self.roster_changes.send(crate::roster::Change::Contacts);
                                     }
                                     self.events.publish("message-status",json!({"state":"roster-cache-invalidated","operations":operations}));
-                                    Ok(None)
+                                    Ok(())
                                 },
                                 Ok(Some(PushNotification::GroupAppUpdate))=>{
-                                    self.events.publish("message-status",json!({"state":"group-app-update"}));Ok(None)
+                                    self.events.publish("message-status",json!({"state":"group-app-update"}));Ok(())
                                 },
                                 Ok(Some(PushNotification::Recall(notices))) => {
                                     inbox.recall(notices, push.budget);
-                                    Ok(None)
+                                    Ok(())
                                 },
                                 Ok(None) => Err(e),
                                 Err(error) => Err(error),
                                 }
                             }
                         }else{Err(e)};
-                        match converted{
-                            Ok(Some(event))=>{self.events.publish_onebot(&s.uin,event);},
-                            Ok(None)=>{},
-                            Err(e)=>{
-                                let mut detail=core::message::push_diagnostics(&raw);
-                                detail["state"]="message-unsupported".into();detail["code"]=e.code.into();
-                                self.events.publish("message-status",detail);
-                            },
+                        if let Err(e) = converted {
+                            let mut detail=core::message::push_diagnostics(&raw);
+                            detail["state"]="message-unsupported".into();detail["code"]=e.code.into();
+                            self.events.publish("message-status",detail);
                         }
                     }}}
                 }

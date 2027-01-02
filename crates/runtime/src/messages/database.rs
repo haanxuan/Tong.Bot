@@ -20,6 +20,8 @@ struct Idle {
 }
 struct Pool {
     idle: Mutex<Option<Idle>>,
+    #[cfg(test)]
+    running: Arc<()>,
 }
 
 #[derive(Clone)]
@@ -34,11 +36,18 @@ impl Database {
         let pool = pools.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
             let pool = Arc::new(Pool {
                 idle: Mutex::new(None),
+                #[cfg(test)]
+                running: Arc::new(()),
             });
             pools.insert(key, Arc::downgrade(&pool));
             pool
         });
         Self { pool }
+    }
+    // 只统计本临时目录已进入阻塞线程的任务，避免并行测试干扰。
+    #[cfg(test)]
+    pub(crate) fn running_jobs(&self) -> usize {
+        Arc::strong_count(&self.pool.running) - 1
     }
     pub fn close_idle(&self) {
         self.pool.idle.lock().unwrap().take();
@@ -164,6 +173,8 @@ pub async fn run<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _database = Database::new(&root);
+        #[cfg(test)]
+        let _running = _database.pool.running.clone();
         work(&root)
     })
     .await

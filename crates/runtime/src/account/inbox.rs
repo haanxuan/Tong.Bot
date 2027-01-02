@@ -1,17 +1,46 @@
 //! 同一连接的接收流水线。所有 Future 都由账号任务轮询，不派生跨代消费者。
 use super::{incoming_memory::*, *};
-use crate::core::message::{Message, Notification, recall::Recall};
+use crate::{
+    core::{
+        interactions::{Poke, Reaction},
+        message::{FriendRequest, Message, Notification, recall::Recall},
+    },
+    messages,
+};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::VecDeque;
 use tokio::sync::OwnedSemaphorePermit;
 
 const CAPACITY: usize = 64;
 type Admitted = (Message, OwnedSemaphorePermit);
-type Stored = (
-    Arc<Message>,
-    Result<Option<serde_json::Value>>,
-    Arc<OwnedSemaphorePermit>,
-);
+type Outcome = Result<Option<serde_json::Value>>;
+enum Stored {
+    Message(Arc<Message>, Outcome, Arc<OwnedSemaphorePermit>),
+    Membership(Result<group_join::Prepared>),
+    Joined(group_join::Events),
+    Events(Vec<Outcome>, serde_json::Value),
+}
+
+struct Commit {
+    count: usize,
+    task: BoxFuture<'static, Stored>,
+}
+impl Commit {
+    fn one(task: impl Future<Output = Stored> + Send + 'static) -> Self {
+        Self {
+            count: 1,
+            task: Box::pin(task),
+        }
+    }
+}
+
+pub(super) enum Event {
+    Poke(Poke),
+    Reaction(Reaction),
+    Friend(FriendRequest),
+    Group(Notification),
+    Recall(Vec<Recall>),
+}
 
 // 所有阶段共用同一个有界窗口。只要占位还在，后面的同会话事件就不能越过它。
 enum Job {
@@ -20,7 +49,7 @@ enum Job {
     Packed(Pending),
     Running(CancellationToken),
     Notice(Notification, Option<OwnedSemaphorePermit>),
-    Recall(Vec<Recall>, Option<OwnedSemaphorePermit>),
+    Event(Event, Option<OwnedSemaphorePermit>, serde_json::Value),
 }
 type Lookup<'a> = BoxFuture<'a, (Chat, Result<Admitted>)>;
 
@@ -38,7 +67,7 @@ pub(super) struct Inbox<'a> {
     queue: VecDeque<(Chat, Job)>,
     packing: Option<BoxFuture<'static, Result<(Buffer, Pending)>>>,
     incoming: FuturesUnordered<Lookup<'a>>,
-    storing: Option<BoxFuture<'static, Stored>>,
+    storing: Option<Commit>,
 }
 
 impl Drop for Inbox<'_> {
@@ -73,7 +102,7 @@ impl<'a> Inbox<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.len() + self.joins.len() + usize::from(self.storing.is_some())
+        self.queue.len() + self.joins.len() + self.storing.as_ref().map_or(0, |commit| commit.count)
     }
 
     pub fn full(&self) -> bool {
@@ -102,26 +131,32 @@ impl<'a> Inbox<'a> {
         self.account.diagnostics.depth(self.len());
     }
 
-    pub fn recall(&mut self, notices: Vec<Recall>, budget: Option<OwnedSemaphorePermit>) {
-        debug_assert!(!self.full());
-        // 同一帧的撤回共享已校验的群号；私聊只有一条。
-        let Some(first) = notices.first() else { return };
-        let chat = if let Some(group) = first.group {
-            Chat::Group(group)
-        } else {
-            let peer = if first.author == self.uid {
-                first.recipient.as_deref()
-            } else {
-                Some(first.author.as_str())
-            };
-            Chat::Private(peer.and_then(|uid| {
-                crate::messages::uin_for(&self.store.root, uid)
-                    .ok()
-                    .flatten()
-            }))
+    pub fn event(&mut self, event: Event, budget: Option<OwnedSemaphorePermit>, raw: &[u8]) {
+        let chat = match &event {
+            Event::Poke(p) if p.group => Chat::Group(p.peer),
+            Event::Poke(p) => Chat::Private(Some(p.peer)),
+            Event::Reaction(r) => Chat::Group(r.group),
+            Event::Friend(r) => Chat::Private(r.source_uin),
+            Event::Group(n) => Chat::Group(n.group),
+            Event::Recall(items) => {
+                // 同帧撤回已校验群号。私聊仅有 UID，沿用未知对端屏障，提交时再解析。
+                let Some(first) = items.first() else { return };
+                first.group.map_or(Chat::Private(None), Chat::Group)
+            }
         };
-        self.queue.push_back((chat, Job::Recall(notices, budget)));
+        debug_assert!(!self.full());
+        let detail = if raw.is_empty() {
+            json!({})
+        } else {
+            core::message::push_diagnostics(raw)
+        };
+        self.queue
+            .push_back((chat, Job::Event(event, budget, detail)));
         self.account.diagnostics.depth(self.len());
+    }
+
+    pub fn recall(&mut self, notices: Vec<Recall>, budget: Option<OwnedSemaphorePermit>) {
+        self.event(Event::Recall(notices), budget, &[]);
     }
 
     fn current(&self) -> bool {
@@ -135,36 +170,42 @@ impl<'a> Inbox<'a> {
         }));
     }
 
-    fn publish_notice(&self, result: Result<Option<serde_json::Value>>) {
+    fn publish_notice(&self, result: Outcome, detail: &serde_json::Value) {
         match result {
             Ok(Some(event)) => self.account.events.publish_onebot(self.owner, event),
             Ok(None) => {}
-            Err(error) => self.account.events.publish(
-                "message-status",
-                json!({"state":"message-unsupported","code":error.code}),
-            ),
+            Err(error) => {
+                let mut detail = detail.clone();
+                detail["state"] = "message-unsupported".into();
+                detail["code"] = error.code.into();
+                self.account.events.publish("message-status", detail);
+            }
         }
     }
 
     // 在至多 64 个位置中选择会话队首，不为群号建立常驻队列或任务。
-    fn start_ready(&mut self) -> bool {
-        let Some(index) = self.queue.iter().enumerate().position(|(i, (chat, job))| {
-            matches!(job, Job::Packed(_) | Job::Notice(..) | Job::Recall(..))
+    fn ready_index(&self) -> Option<usize> {
+        if self.storing.is_some() {
+            return None;
+        }
+        self.queue.iter().enumerate().position(|(i, (chat, job))| {
+            matches!(job, Job::Packed(_) | Job::Notice(..) | Job::Event(..))
                 && !self
                     .queue
                     .iter()
                     .take(i)
                     .any(|(other, _)| chat.conflicts(*other))
                 && !matches!(chat, Chat::Group(group) if self.joins.pending_for(*group))
-        }) else {
-            return false;
-        };
+        })
+    }
+
+    fn start_ready(&mut self, index: usize) {
         let (chat, job) = self.queue.remove(index).unwrap();
         if !self.current() {
             self.failed(Error {
                 code: "SESSION_OWNER_MISMATCH",
             });
-            return true;
+            return;
         }
         match job {
             Job::Packed(pending) => {
@@ -208,28 +249,43 @@ impl<'a> Inbox<'a> {
                     (chat, result)
                 }));
             }
-            Job::Notice(n, _budget) => {
-                let result = if self.draining.is_cancelled() {
-                    crate::messages::notify(&self.store.root, self.owner, self.uid, n)
-                } else {
-                    self.joins.handle(n)
-                };
-                self.publish_notice(result);
+            Job::Notice(n, budget) => {
+                let prepared = self.joins.prepare(n, budget, self.draining.is_cancelled());
+                self.storing = Some(Commit::one(
+                    async move { Stored::Membership(prepared.await) },
+                ));
             }
-            Job::Recall(notices, _budget) => {
-                let owner = self.owner.parse().expect("已验证账号");
-                for n in notices {
-                    self.publish_notice(crate::messages::recall(
-                        &self.store.root,
-                        owner,
-                        self.uid,
-                        n,
-                    ));
-                }
+            Job::Event(event, budget, detail) => {
+                let (store, owner, uid) = (
+                    self.store.clone(),
+                    self.owner.to_owned(),
+                    self.uid.to_owned(),
+                );
+                self.storing = Some(Commit::one(async move {
+                    let result = messages::run(store.root.clone(), move |root| {
+                        let (_store, _budget) = (store, budget);
+                        let uin = owner.parse().expect("已验证账号");
+                        let single = match event {
+                            Event::Poke(p) => messages::poke(root, uin, &uid, p),
+                            Event::Reaction(r) => messages::reaction(root, uin, &uid, r),
+                            Event::Friend(r) => messages::friend_request(root, uin, &uid, r),
+                            Event::Group(n) => messages::notify(root, &owner, &uid, n),
+                            // 每条撤回独立报告错误，不能因首条失败而跳过同帧其他撤回。
+                            Event::Recall(items) => {
+                                return Ok(items
+                                    .into_iter()
+                                    .map(|n| messages::recall(root, uin, &uid, n))
+                                    .collect());
+                            }
+                        };
+                        Ok(vec![single])
+                    })
+                    .await;
+                    Stored::Events(result.unwrap_or_else(|e| vec![Err(e)]), detail)
+                }));
             }
             _ => unreachable!(),
         }
-        true
     }
 
     // 每步仅转交所有权。外层 select 取消等待时，任务和消息仍在字段中。
@@ -251,14 +307,12 @@ impl<'a> Inbox<'a> {
             )));
         }
         // 提交和发布是同一个串行出口。写库期间也不让撤回先查索引。
-        if self.storing.is_none() && self.start_ready() {
-            self.account.diagnostics.depth(self.len());
-            return;
-        }
+        let ready = self.ready_index();
         // 只有满载且没有可提交的消息才降级；不延长已开始的等待期限。
         if self.full()
             && !self.incoming.is_empty()
             && self.storing.is_none()
+            && ready.is_none()
             && !self.draining.is_cancelled()
         {
             self.lookup_deadline
@@ -267,7 +321,15 @@ impl<'a> Inbox<'a> {
             self.lookup_deadline = None;
         }
         tokio::select! {
-            Some(()) = self.joins.finish_next(), if self.joins.len() != 0 => {},
+            // 持续到达的通知不能抢占已完成的普通消息和入群补查。
+            Some(index) = std::future::ready(ready), if ready.is_some() => self.start_ready(index),
+            Some((count, commit)) = self.joins.next_batch(), if self.joins.len() != 0 && self.storing.is_none() => {
+                if !self.current() {
+                    self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
+                } else if count != 0 {
+                    self.storing = Some(Commit { count, task: Box::pin(async move { Stored::Joined(commit.await) }) });
+                }
+            },
             _ = async { tokio::time::sleep_until(self.lookup_deadline.unwrap()).await }, if self.lookup_deadline.is_some() => {
                 self.account.diagnostics.pressure_timeout();
                 self.lookups.cancel();
@@ -298,15 +360,36 @@ impl<'a> Inbox<'a> {
                 if !self.current() {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
                 } else if !seen.contains(&message.event_id, Instant::now()) {
-                    self.storing = Some(Box::pin(commit(self.store.clone(), self.owner.to_owned(), message, permit)));
+                    self.storing = Some(Commit::one(commit(self.store.clone(), self.owner.to_owned(), message, permit)));
                 }
             }
-            (message, stored, _permit) = async { self.storing.as_mut().unwrap().await }, if self.storing.is_some() => {
+            stored = async { self.storing.as_mut().unwrap().task.as_mut().await }, if self.storing.is_some() => {
                 self.storing = None;
-                if self.current() {
-                    self.account.publish_received(self.owner, self.generation, &message, stored, seen).await;
-                } else {
+                if !self.current() {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
+                } else {
+                    match stored {
+                        Stored::Message(message, result, _permit) => {
+                            self.account.publish_received(self.owner, self.generation, &message, result, seen).await;
+                        }
+                        Stored::Membership(prepared) => {
+                            let event = prepared.and_then(|prepared| {
+                                // 读取映射时可能已退群或断开，不能再发旧连接的补查。
+                                if let group_join::Prepared::Missing(n, _) = &prepared
+                                    && (self.draining.is_cancelled() || self.queue.iter().any(|(_, job)| {
+                                        matches!(job, Job::Notice(left, _) if left.kind == "group_decrease" && left.group == n.group && left.member == n.member)
+                                    })) {
+                                    return Ok(None);
+                                }
+                                self.joins.accept(prepared)
+                            });
+                            self.publish_notice(event, &json!({}));
+                        }
+                        Stored::Joined(events) => self.joins.publish(events),
+                        Stored::Events(events, detail) => {
+                            for result in events { self.publish_notice(result, &detail); }
+                        }
+                    }
                 }
             }
         }
@@ -387,7 +470,7 @@ async fn commit(
         crate::messages::receive(root, &owner, &copy)
     })
     .await;
-    (message, stored, permit)
+    Stored::Message(message, stored, permit)
 }
 
 #[cfg(test)]
@@ -473,6 +556,66 @@ mod tests {
             .unwrap();
         assert!(events.is_empty());
         assert_eq!(account.status().await.received_messages, 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_inbox_keeps_notice_budget_and_store_until_sqlite_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/owner");
+        let account = Account::new(root.clone(), Events::new(), false);
+        *account.expected_uin.write().unwrap() = Some(OWNER.into());
+        let events = account.events.onebot_events(OWNER);
+        let store = Store::acquire(&root).unwrap();
+        let mut inbox = Inbox::new(&account, &store, OWNER, "u_self", 0);
+        let mut seen = RecentIds::default();
+        let db = rusqlite::Connection::open(root.join("messages.sqlite")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(CAPACITY));
+        for seq in 0..CAPACITY {
+            let raw = group_sender_tests::group_poke(seq as u64 + 1, 123456);
+            let Some(core::interactions::Notice::Poke(p)) =
+                core::interactions::decode(&raw, 12345678).unwrap()
+            else {
+                panic!("模拟戳一戳解码失败")
+            };
+            inbox.event(
+                Event::Poke(p),
+                Some(budget.clone().try_acquire_owned().unwrap()),
+                &raw,
+            );
+        }
+        assert!(inbox.full());
+        assert_eq!(budget.available_permits(), 0);
+        timeout(Duration::from_secs(2), async {
+            while account._database.running_jobs() == 0 {
+                tokio::select! {
+                    _ = inbox.advance(&mut seen) => {},
+                    _ = tokio::task::yield_now() => {},
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inbox.len(), CAPACITY);
+        assert_eq!(budget.available_permits(), 0);
+        drop(inbox);
+        drop(store);
+        assert_eq!(budget.available_permits(), CAPACITY - 1);
+        assert_eq!(
+            Store::acquire(&root).err().unwrap().code,
+            "SESSION_STORE_BUSY"
+        );
+        db.execute_batch("ROLLBACK").unwrap();
+        timeout(Duration::from_secs(2), async {
+            while account._database.running_jobs() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.available_permits(), CAPACITY);
+        assert!(events.is_empty(), "阻塞任务不能发布旧连接的通知");
+        Store::acquire(&root).unwrap();
     }
 
     #[tokio::test]

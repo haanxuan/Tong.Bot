@@ -2,6 +2,7 @@ use super::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
 
+mod notifications;
 mod offline;
 
 struct Harness {

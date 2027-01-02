@@ -607,13 +607,14 @@ async fn linux_group_poke_push_uses_framed_group_and_numeric_template_ids() {
     let address = listener.local_addr().unwrap();
     let events = Events::new();
     let mut output = events.onebot_events(OWNER);
-    let (mut peer, (_temp, _account, stop, running)) =
+    let (mut peer, (_temp, account, stop, running)) =
         tokio::join!(handshake(listener), start_account(address, events));
     let _cancel_on_drop = stop.clone().drop_guard();
 
     timeout(Duration::from_secs(5), async {
-        // A repeat and a mismatched group are both acknowledged. Neither is
-        // published. A second poke without a tips ID has a new sequence.
+        // 每帧都应先收到 ACK。解锁后，重推和群号不符的帧均不能新增事件。
+        let db = rusqlite::Connection::open(account.root.join("messages.sqlite")).unwrap();
+        let mut published = 0;
         for (sso_seq, poke_seq, group, expected) in [
             (101, 41, 0, true),
             (102, 41, 0, false),
@@ -622,12 +623,19 @@ async fn linux_group_poke_push_uses_framed_group_and_numeric_template_ids() {
         ] {
             let raw = group_poke(poke_seq, group);
             let push = [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
             reply(&mut peer, sso::PUSH, sso_seq, push).await;
             let (seq, command) = request(&mut peer).await;
             assert_eq!(command, sso::ACK, "numeric IDs need no roster request");
             reply(&mut peer, &command, seq, vec![]).await;
+            assert!(output.is_empty(), "写锁未释放时不能提前发布");
+            db.execute_batch("ROLLBACK").unwrap();
+            while account.diagnostics(&account.status().await)["queueDepth"] != 0 {
+                tokio::task::yield_now().await;
+            }
             if expected {
-                let event = output.try_recv().expect("publish a new poke before ACK");
+                let event = output.try_recv().expect("提交后必须发布新的戳一戳");
+                published += 1;
                 assert_eq!(event["post_type"], "notice");
                 assert_eq!(event["notice_type"], "notify");
                 assert_eq!(event["sub_type"], "poke");
@@ -638,6 +646,12 @@ async fn linux_group_poke_push_uses_framed_group_and_numeric_template_ids() {
                 assert!(event.get("poke_id").is_none());
             }
             assert!(output.try_recv().is_err());
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM notifications", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                published
+            );
         }
     })
     .await

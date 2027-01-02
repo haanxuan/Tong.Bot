@@ -663,12 +663,30 @@ async fn join_fixture() -> (
     (temp, store, account, rx)
 }
 
+// 单测逐步驱动收件箱使用的两个阶段，仍检查真实的补查次数、去重及发布结果。
+impl group_join::Pending<'_> {
+    async fn handle(
+        &mut self,
+        n: core::message::Notification,
+    ) -> Result<Option<serde_json::Value>> {
+        self.cancel_departed(&n);
+        let prepared = self.prepare(n, None, false).await?;
+        self.accept(prepared)
+    }
+
+    async fn finish_next(&mut self) -> Option<()> {
+        let (_, commit) = self.next_batch().await?;
+        self.publish(commit.await);
+        Some(())
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn group_join_timeout_is_bounded_and_does_not_claim_notice() {
     let (_temp, store, account, mut rx) = join_fixture().await;
     let mut output = account.events.onebot_events(OWNER);
     let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
-    assert!(joins.handle(join_notice(42)).unwrap().is_none());
+    assert!(joins.handle(join_notice(42)).await.unwrap().is_none());
     // 不回复任何请求，用虚拟时钟走完三次超时及两次退避。
     let start = Instant::now();
     let result = timeout(Duration::from_secs(11), joins.finish_next()).await;
@@ -691,7 +709,7 @@ async fn group_join_timeout_is_bounded_and_does_not_claim_notice() {
     assert_eq!(status[0].data["code"], "REQUEST_TIMEOUT");
     assert_eq!(status[0].data["messageType"], 33);
     crate::messages::remember_identity(&store.root, "u_new", SENDER).unwrap();
-    let event = joins.handle(join_notice(42)).unwrap().unwrap();
+    let event = joins.handle(join_notice(42)).await.unwrap().unwrap();
     assert_eq!(event["user_id"], SENDER);
 }
 
@@ -702,7 +720,7 @@ async fn group_join_queue_wait_does_not_consume_request_attempts() {
     for id in 1..=9 {
         let mut n = join_notice(id);
         n.member = format!("u_{id}");
-        assert!(joins.handle(n).unwrap().is_none());
+        assert!(joins.handle(n).await.unwrap().is_none());
     }
     // 第九人至少等两轮才能发出首个请求，等待时间超过单次请求超时。
     assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
@@ -730,14 +748,14 @@ async fn group_join_rechecks_local_identity_and_skips_departed_group() {
     let mut output = account.events.onebot_events(OWNER);
     let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
     for group in [42, 42, 43] {
-        assert!(joins.handle(join_notice(group)).unwrap().is_none());
+        assert!(joins.handle(join_notice(group)).await.unwrap().is_none());
     }
     assert_eq!(joins.len(), 2);
     let mut leave = join_notice(42);
     leave.kind = "group_decrease";
     leave.subtype = "leave";
     assert_eq!(
-        joins.handle(leave).unwrap_err().code,
+        joins.handle(leave).await.unwrap_err().code,
         "ONEBOT_ID_UNRESOLVED"
     );
     let observe = async {
@@ -762,18 +780,18 @@ async fn group_join_last_leave_and_disconnect_cancel_only_their_own_requests() {
     let (_temp, store, account, mut rx) = join_fixture().await;
     let mut output = account.events.onebot_events(OWNER);
     let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
-    joins.handle(join_notice(42)).unwrap();
+    joins.handle(join_notice(42)).await.unwrap();
     assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
     let first = rx.try_recv().unwrap();
     let mut leave = join_notice(42);
     leave.kind = "group_decrease";
     leave.subtype = "leave";
     assert_eq!(
-        joins.handle(leave).unwrap_err().code,
+        joins.handle(leave).await.unwrap_err().code,
         "ONEBOT_ID_UNRESOLVED"
     );
     // 旧补查尚未回收，同一成员又加入另一个群。
-    joins.handle(join_notice(43)).unwrap();
+    joins.handle(join_notice(43)).await.unwrap();
     assert_eq!(joins.finish_next().await, Some(()));
     assert!(first.cancel.is_cancelled());
     assert_eq!(joins.len(), 1);
@@ -791,7 +809,7 @@ async fn group_join_rejects_wrong_uid_without_retry_or_cache_write() {
     let (_temp, store, account, mut rx) = join_fixture().await;
     let mut output = account.events.onebot_events(OWNER);
     let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
-    assert!(joins.handle(join_notice(42)).unwrap().is_none());
+    assert!(joins.handle(join_notice(42)).await.unwrap().is_none());
     let respond = async {
         let job = rx.recv().await.unwrap();
         let body = b(4, b(1, [b(1, "u_other"), b(2, []), u(3, 999)].concat()));
