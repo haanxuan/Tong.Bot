@@ -286,6 +286,122 @@ fn cq_raw_output_keeps_all_segments_and_escapes_parameters() {
 }
 
 #[tokio::test]
+async fn offline_history_same_second_group_backfill() {
+    check_offline_history(true).await;
+}
+
+#[tokio::test]
+async fn offline_history_same_second_private_pushes() {
+    check_offline_history(false).await;
+}
+
+async fn check_offline_history(group: bool) {
+    use tong_runtime::core::codec::{bytes as b, uint as u};
+
+    let (_temp, app, record) = fixture().await;
+    let manager = app.manager().unwrap();
+    manager
+        .set_endpoint(
+            tong_runtime::remote::Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap(),
+        )
+        .await
+        .unwrap();
+    let root = manager.root_for(&record);
+    let (action, peer, key) = if group {
+        ("get_group_msg_history", "group_id", "message_seq")
+    } else {
+        ("get_friend_msg_history", "user_id", "nt_sequence")
+    };
+    let mut ids = HashMap::new();
+    for seq in [103, 101, 102] {
+        // 102 是自身推送；群消息 101 从历史回填，私聊则全部为实时推送。
+        let sender = if seq == 102 { 12345678 } else { 42 };
+        let route = if group {
+            [u(1, sender), b(8, u(1, 42))].concat()
+        } else {
+            [u(1, sender), u(5, if seq == 102 { 42 } else { 12345678 })].concat()
+        };
+        // 让另一种序号逆序，避免误用私聊消息头序号或群消息的 NT 字段。
+        let (head, nt) = if group {
+            (seq, 1000 - seq)
+        } else {
+            (1000 - seq, seq)
+        };
+        let message = core::message::decode(
+            &[
+                b(1, route),
+                b(
+                    2,
+                    [
+                        u(1, if group { 82 } else { 166 }),
+                        u(4, seq),
+                        u(5, head),
+                        u(6, 100),
+                        u(11, nt),
+                    ]
+                    .concat(),
+                ),
+                b(3, b(1, b(2, b(1, b(1, "同秒"))))),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let row = if group && seq == 101 {
+            messages::history_message(&root, &record.uin, &message).unwrap()
+        } else {
+            messages::receive(&root, &record.uin, &message)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(row[key], seq);
+        ids.insert(seq, row["message_id"].as_u64().unwrap());
+    }
+    let mut anchors = vec![(key, 102), ("message_id", ids[&102])];
+    if !group {
+        anchors.push(("message_seq", 898));
+    }
+    for (field, value) in anchors {
+        for older in [true, false] {
+            for count in [0, 1, 20, 200] {
+                let result = last(
+                    app.clone(),
+                    record.clone(),
+                    json!({"action":action,
+                    "params":{(peer):42,(field):value,"count":count,"reverseOrder":older}}),
+                )
+                .await;
+                assert_eq!(result["retcode"], 0, "{result}");
+                let data = &result["data"];
+                assert_eq!(
+                    data["source"],
+                    if count == 0 {
+                        "not_queried"
+                    } else {
+                        "local_index"
+                    }
+                );
+                assert_eq!(data["partial"], count != 0);
+                let expected: &[u64] = match (count, field, older) {
+                    (0, _, _) => &[],
+                    (1, _, _) | (_, "message_id", false) => &[102],
+                    (_, "message_id", true) => &[103, 101, 102],
+                    (_, _, true) => &[101, 102],
+                    (_, _, false) => &[102, 103],
+                };
+                let rows = data["messages"].as_array().unwrap();
+                let actual: Vec<_> = rows.iter().map(|m| m[key].as_u64().unwrap()).collect();
+                assert_eq!(actual, expected, "{field} {older} {count}");
+                for (row, seq) in rows.iter().zip(expected) {
+                    assert_eq!(row["message_id"], ids[seq]);
+                    assert_eq!(row["real_id"], ids[seq]);
+                }
+            }
+        }
+    }
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn trss_history_and_local_ids_round_trip_without_confusing_sequences() {
     let (_temp, app, record) = fixture().await;
     let manager = app.manager().unwrap();

@@ -132,6 +132,12 @@ fn check_upgrade(from: u32) {
             messages::history(&root, "private", 42, 71, 1, true).unwrap()["messages"],
             json!([data])
         );
+        let anchor = messages::private_history_anchor(&root, 42, 22, false).unwrap();
+        for older in [true, false] {
+            let page =
+                messages::history_by_sequence(&root, "private", 42, anchor, 1, older).unwrap();
+            assert_eq!(page["messages"], json!([data]));
+        }
         assert_eq!(
             messages::resource(&root, "abc", Some("image")).unwrap().id,
             "pic"

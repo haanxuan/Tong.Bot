@@ -78,7 +78,8 @@
 - `message_id` 和普通消息的 `real_id` 指向同一条本账号本地记录。`get_msg` 的远端精确定位另用 G + `message_seq` 或 U + `nt_sequence`。转发节点的标识来自节点本身，不可当作外层本地 ID 撤回。
 - 私聊 `message_seq` 是消息头序号，不是 `nt_sequence`。仅在同一会话有唯一索引且能取得正 NT 序号时查窗口；缺行、重号、缺 NT 分别报 `HISTORY_SEQUENCE_NOT_FOUND`、`HISTORY_SEQUENCE_AMBIGUOUS`、`HISTORY_NT_SEQUENCE_MISSING`。知道 NT 值的调用者可以直接传 `nt_sequence`。不能用 `message_id` 或 `client_sequence` 猜 NT。
 - 0 表示未指定。多个非零锚点（即使数字相同）报 `HISTORY_ANCHOR_CONFLICT`。`reverseOrder` 与 `reverse_order` 同传须一致，否则 `HISTORY_DIRECTION_CONFLICT`。`cursor` 绑定账号、会话和方向，不与非零锚点混用；续页建议只传会话、`count` 和 `cursor`。
-- 离线沿用本地时间线 `source=local_index,partial=true`；远程序号必须能定位本地记录，远端游标不做离线回退。在线沿用每次最多 12 页/窗口；普通失败或超时有进度时保留 `data.messages` 与首个未完成窗口的 `next_cursor`，显式续查可能重叠，按本地 ID 去重。云崽包装方法只取 `messages`，需要游标时直接调用 `sendApi`。
+- 离线返回 `source=local_index,partial=true`，远端游标不做离线回退。无锚点或传 `message_id` 时仍按时间、本地 ID 排序。指定非零 `message_seq` 或 `nt_sequence` 必须能定位本地记录：跨秒按时间，同秒按群序号或私聊 NT 序号，序号相同时按本地 ID。与锚点同秒且缺少有效序号的记录无法判定方向，不纳入该页；仍可按本地 ID 查询。两种方向均包含锚点，续查时请沿用同类锚点并按本地 ID 去重。
+- 在线沿用每次最多 12 页/窗口；普通失败或超时有进度时保留 `data.messages` 与首个未完成窗口的 `next_cursor`，显式续查可能重叠，按本地 ID 去重。云崽包装方法只取 `messages`，需要游标时直接调用 `sendApi`。
 
 ## 消息段、事件和防回环
 

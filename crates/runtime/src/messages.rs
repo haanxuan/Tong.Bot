@@ -1100,11 +1100,90 @@ pub fn history(
     let sql = format!(
         "SELECT id,event FROM message_events WHERE kind=?1 AND peer=?2 AND (timestamp,id) {ordering} LIMIT ?5"
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_error)?;
+    history_page(
+        &conn,
+        &sql,
+        params![kind, peer, stamp, id, count],
+        descending,
+    )
+}
+
+/// 仅用于离线序号锚点。私聊消息头序号须先通过 private_history_anchor 映射为 NT 序号。
+pub fn history_by_sequence(
+    root: &Path,
+    kind: &str,
+    peer: i64,
+    (id, sequence): (i64, u32),
+    count: u32,
+    older: bool,
+) -> Result<Value> {
+    crate::core::check(count <= 200, "HISTORY_PAGE_LIMIT")?;
+    crate::core::check(sequence > 0, "HISTORY_SEQUENCE_NOT_FOUND")?;
+    let path = match kind {
+        "group" => "$.message_seq",
+        "private" => "$.nt_sequence",
+        _ => {
+            return Err(Error {
+                code: "HISTORY_SEQUENCE_NOT_FOUND",
+            });
+        }
+    };
+    let conn = open(root)?;
+    let stamp: i64 = conn
+        .query_row(
+            "SELECT timestamp FROM messages WHERE id=?1 AND kind=?2 AND peer=?3
+             AND json_type(event,?4)='integer' AND json_extract(event,?4)=?5",
+            params![id, kind, peer, path, sequence],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or(Error {
+            code: "HISTORY_SEQUENCE_NOT_FOUND",
+        })?;
+    history_page(
+        &conn,
+        &sequence_history_sql(older),
+        params![kind, peer, stamp, sequence, id, count, path],
+        older,
+    )
+}
+
+fn sequence_history_sql(older: bool) -> String {
+    let (cmp, order, bounds) = if older {
+        ("<", "DESC", "1 AND ?4")
+    } else {
+        (">", "ASC", "?4 AND 4294967295")
+    };
+    // 分开检索同秒和跨秒，让 messages_latest_order 直接定位序号范围，而非遍历整秒。
+    // 排序表达式与 latest.sql 一致；正文仍读 message_events，保留旧私聊回执的序号修正。
+    // 同秒无有效序号时无法判断锚点哪一侧；其他秒仍按时间保留这些旧消息。
+    format!(
+        "WITH timeline AS NOT MATERIALIZED (
+            SELECT src.id,ev.event,src.timestamp,
+                   CASE src.kind WHEN 'group' THEN json_extract(src.event,'$.message_seq')
+                                 ELSE json_extract(src.event,'$.nt_sequence') END AS seq
+            FROM messages src JOIN message_events ev ON ev.id=src.id
+            WHERE src.kind=?1 AND src.peer=?2
+         )
+         SELECT id,event,timestamp,seq FROM timeline
+         WHERE timestamp=?3 AND seq BETWEEN {bounds} AND (seq,id) {cmp}= (?4,?5)
+           AND json_type(event,?7)='integer'
+         UNION ALL
+         SELECT id,event,timestamp,seq FROM timeline WHERE timestamp {cmp} ?3
+         ORDER BY timestamp {order},seq {order},id {order} LIMIT ?6"
+    )
+}
+
+fn history_page(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    descending: bool,
+) -> Result<Value> {
+    let mut stmt = conn.prepare(sql).map_err(db_error)?;
     let rows = stmt
-        .query_map(params![kind, peer, stamp, id, count], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map_err(db_error)?;
     let mut messages = Vec::new();
     for row in rows {
@@ -1115,4 +1194,71 @@ pub fn history(
         messages.reverse();
     }
     Ok(json!({"messages":messages}))
+}
+
+#[test]
+fn sequence_history_seeks_inside_a_busy_second_without_sorting() {
+    use rusqlite::StatementStatus;
+
+    let conn = Connection::open_in_memory().unwrap();
+    initialize(&conn).unwrap();
+    for (kind, path) in [("group", "$.message_seq"), ("private", "$.nt_sequence")] {
+        conn.execute(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<2048)
+             INSERT INTO messages(identity,kind,peer,timestamp,event)
+             SELECT ?1||n,?1,42,100,json_set('{}',?2,n) FROM rows",
+            params![kind, path],
+        )
+        .unwrap();
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM messages WHERE identity=?1||1024",
+                [kind],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for older in [true, false] {
+            let sql = sequence_history_sql(older);
+            let args = params![kind, 42, 100, 1024, id, 5, path];
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(args, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            println!("EXPLAIN: {kind} older={older} {plan:?}");
+            assert_eq!(
+                plan.iter()
+                    .filter(|s| s.contains("SEARCH") && s.contains("messages_latest_order"))
+                    .count(),
+                2,
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|s| s.contains("TEMP B-TREE") || s.contains("SCAN")),
+                "{plan:?}"
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let seqs = stmt
+                .query_map(args, |r| r.get::<_, u32>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                seqs,
+                if older {
+                    [1024, 1023, 1022, 1021, 1020]
+                } else {
+                    [1024, 1025, 1026, 1027, 1028]
+                }
+            );
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+            assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+            let steps = stmt.get_status(StatementStatus::VmStep);
+            assert!(steps < 1000, "同秒查找不应遍历锚点之前的消息：{steps}");
+        }
+    }
 }
