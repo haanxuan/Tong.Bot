@@ -6,6 +6,20 @@ static HANDSHAKES: Semaphore = Semaphore::const_new(8);
 pub(super) const MAX_RETRIES: u32 = 10;
 const STABLE: Duration = Duration::from_secs(30);
 
+pub(super) fn retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "CONNECTION_CLOSED"
+            | "CONNECT_FAILED"
+            | "CONNECT_TIMEOUT"
+            | "FRAME_TIMEOUT"
+            | "REQUEST_TIMEOUT"
+            | "WRITE_FAILED"
+            | "PUSH_BACKPRESSURE"
+            | "MESSAGE_ACK_LIMIT"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Retries {
     attempt: u32,
@@ -43,19 +57,7 @@ impl Retries {
     }
 
     pub(super) fn next(&mut self, code: &str) -> Option<(u32, Duration)> {
-        if self.attempt >= MAX_RETRIES
-            || !matches!(
-                code,
-                "CONNECTION_CLOSED"
-                    | "CONNECT_FAILED"
-                    | "CONNECT_TIMEOUT"
-                    | "FRAME_TIMEOUT"
-                    | "REQUEST_TIMEOUT"
-                    | "WRITE_FAILED"
-                    | "PUSH_BACKPRESSURE"
-                    | "MESSAGE_ACK_LIMIT"
-            )
-        {
+        if self.attempt >= MAX_RETRIES || !retryable(code) {
             return None;
         }
         // 保留初始 1、2、4 秒，之后指数增长；即使到达上限仍在 48～60 秒间错峰。

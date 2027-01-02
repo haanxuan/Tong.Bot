@@ -13,6 +13,7 @@ enum Case {
     MissingRegistrationResult,
     EmptyRegistrationResult,
     Cancelled,
+    KickedDuring(&'static str),
     KickedAfterOnline,
     SecurityRejected,
     ReconnectRejected,
@@ -145,6 +146,12 @@ async fn saved_case(case: Case) {
             let (seq, cmd, _) = request(&mut peer).await;
             assert_eq!(cmd, expected, "{case:?}");
             commands.push(cmd.clone());
+            if case == Case::KickedDuring(expected) {
+                peer.write_all(&response(900, "StatusService.KickNT", vec![]))
+                    .await
+                    .unwrap();
+                break;
+            }
             if expected == sso::sync::REQUEST && case == Case::Cancelled {
                 observer.cancel.lock().await.cancel();
                 break;
@@ -189,6 +196,7 @@ async fn saved_case(case: Case) {
             }
             if expected == sso::sync::REQUEST
                 && case != Case::HeartbeatRejected
+                && case != Case::KickedDuring(sso::D2_HEARTBEAT)
                 && case != Case::KickedAfterOnline
                 && case != Case::ReconnectRejected
             {
@@ -246,6 +254,14 @@ async fn saved_case(case: Case) {
                 peer.read(&mut [0]).await.unwrap(),
                 0,
                 "old socket must close before fallback"
+            );
+        }
+        if matches!(case, Case::KickedDuring(_)) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), listener.accept())
+                    .await
+                    .is_err(),
+                "验证期间被踢后不能重新拨号或回退登录"
             );
         }
         if !case.fallback() {
@@ -326,12 +342,16 @@ async fn saved_case(case: Case) {
                 | Case::MissingRegistrationResult
                 | Case::EmptyRegistrationResult => "REGISTER_RESPONSE_EMPTY",
                 Case::Cancelled => "ACCOUNT_STOPPED",
-                Case::KickedAfterOnline => "ACCOUNT_KICKED",
+                Case::KickedDuring(_) | Case::KickedAfterOnline => "ACCOUNT_KICKED",
                 Case::SecurityRejected => "SECURITY_HOST_REJECTED",
                 Case::ReconnectRejected => "REGISTER_REJECTED",
                 _ => unreachable!(),
             };
             assert_eq!(state.code, expected, "{case:?}");
+            if matches!(case, Case::KickedDuring(_)) {
+                assert_eq!(state.generation, 1);
+                assert_eq!(state.heartbeat_count, 0);
+            }
         }
         account.stop().await.unwrap();
     })
@@ -417,6 +437,13 @@ async fn saved_case(case: Case) {
             current, saved,
             "failed/cancelled restore must preserve saved tickets"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_tickets_kicked_during_verification_do_not_relogin() {
+    for command in [sso::sync::REQUEST, sso::D2_HEARTBEAT] {
+        saved_case(Case::KickedDuring(command)).await;
     }
 }
 

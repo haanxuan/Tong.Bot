@@ -1372,7 +1372,8 @@ impl Account {
             } else { None };
             let registration_at = Instant::now();
             let (session_id,mode)=metadata.lock().unwrap().snapshot();
-            let registration_result = exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel,registration_seq).await.and_then(|response| {
+            let register = exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel,registration_seq);
+            let registration_result = verification_reply(&conn, &s.uin, register).await.and_then(|response| {
                 saved::require_d2(&response, s, *saved_unverified)?;
                 metadata.lock().unwrap().observe(&response, true).map_err(convert)?;
                 if mac {
@@ -1420,7 +1421,7 @@ impl Account {
                     // 首次认证仍是屏障。上线后的心跳和业务写入、ACK 必须共同推进，
                     // 否则心跳可能等待一个只能由本循环轮询的写锁持有者。
                     if self.status.lock().unwrap().heartbeat_count == 0 {
-                        heartbeat_reply = Some(exchange.await);
+                        heartbeat_reply = Some(verification_reply(&conn, &s.uin, exchange).await);
                     } else {
                         heartbeat = Some(exchange);
                     }
@@ -1460,6 +1461,10 @@ impl Account {
                     let mut st = self.status.lock().unwrap();
                     if cancel.is_cancelled() { return Ok(()); }
                     if st.heartbeat_count == 0 {
+                        // 回包与踢下线可能在同一次轮询中到达，签名恢复期间也可能收到推送。
+                        if conn.has_authenticated_kick(&s.uin) {
+                            return Err(RequestError { code: "ACCOUNT_KICKED", delivery: Delivery::Unknown });
+                        }
                         // 直连会话可能尚未绑定实例；只用首次验证通过的身份填空，不覆盖已有绑定。
                         let mut owner = self.expected_uin.write().unwrap();
                         check(owner.as_ref().is_none_or(|uin| uin == &s.uin), "SESSION_OWNER_MISMATCH").map_err(convert)?;
@@ -1680,20 +1685,15 @@ impl Account {
                 pending.clear();
             }
         }
+        let may_reconnect =
+            |code: &str| reconnect::retryable(code) || crate::remote::recoverable(code);
         if !verified {
-            // 注册期间的网络关闭也可能与已通过 D2 校验的强制下线同帧到达。
-            if result.as_ref().is_err_and(|e| {
-                matches!(
-                    e.code,
-                    "CONNECTION_CLOSED" | "PUSH_BACKPRESSURE" | "WRITE_FAILED"
-                )
-            }) && pending.iter().any(|push| {
-                crate::transport::is_kick(&push.response.command)
-                    && sso::require_d2(&push.response, &s.uin).is_ok()
-            }) {
-                result = Err(convert(Error {
-                    code: "ACCOUNT_KICKED",
-                }));
+            // 超时或断流可能先结束请求。等读任务交还队列及未能入队的完整尾帧后再决定能否重连。
+            if let Err(error) = &mut result
+                && may_reconnect(error.code)
+                && pending.iter().any(|push| push.authenticated_kick(&s.uin))
+            {
+                error.code = "ACCOUNT_KICKED";
             }
             pending.clear();
         }
@@ -1720,12 +1720,37 @@ impl Account {
                 crate::remote::recoverable(error.code)
                     || crate::remote::authorization_denied(error.code)
             })
+            && let Err(error) = owner.unresolved().await
         {
-            owner.unresolved().await.map_err(convert)?;
+            // 签名收尾仍要执行，但其临时故障不能让已被踢的账号重新拨号。
+            if result.as_ref().is_err_and(|e| e.code == "ACCOUNT_KICKED")
+                && may_reconnect(error.code)
+            {
+                tracing::warn!(operation = "signing-cleanup", code = error.code, generation);
+            } else {
+                return Err(convert(error));
+            }
         }
         result
     }
 }
+
+async fn verification_reply(
+    conn: &Connection,
+    uin: &str,
+    exchange: impl Future<Output = std::result::Result<sso::Response, RequestError>>,
+) -> std::result::Result<sso::Response, RequestError> {
+    // 首次验证前只允许当前账号通过 D2 校验的踢下线打断请求，普通推送留在原队列。
+    tokio::select! {
+        biased;
+        _ = conn.wait_for_kick(uin) => Err(RequestError {
+            code: "ACCOUNT_KICKED",
+            delivery: Delivery::Unknown,
+        }),
+        reply = exchange => reply,
+    }
+}
+
 async fn exchange_alive(
     conn: &Connection,
     session: &Session,

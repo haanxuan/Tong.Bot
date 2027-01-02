@@ -131,6 +131,12 @@ pub(crate) struct Push {
     pub budget: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+impl Push {
+    pub(crate) fn authenticated_kick(&self, uin: &str) -> bool {
+        is_kick(&self.response.command) && core::sso::require_d2(&self.response, uin).is_ok()
+    }
+}
+
 pub(crate) fn is_kick(command: &str) -> bool {
     matches!(
         command,
@@ -415,6 +421,20 @@ impl Connection {
     }
     pub(crate) async fn next_buffered(&self, messages: bool, acks: bool) -> Option<Push> {
         self.pushes.next(messages, acks, &self.inner.stop).await
+    }
+    pub(crate) fn has_authenticated_kick(&self, uin: &str) -> bool {
+        self.pushes
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|push| push.authenticated_kick(uin))
+    }
+    // 仅在首次验证屏障内使用，此时还没有常规推送消费者。只查看，不出队或释放预算。
+    pub(crate) async fn wait_for_kick(&self, uin: &str) {
+        while !self.has_authenticated_kick(uin) {
+            self.pushes.ready.notified().await;
+        }
     }
     pub async fn exchange(
         &self,

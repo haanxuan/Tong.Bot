@@ -52,24 +52,196 @@ impl Harness {
         }
     }
 
-    async fn online(&mut self) -> TcpStream {
-        let mut peer = self.listener.accept().await.unwrap().0;
-        for (command, body) in [
-            (sso::ALIVE, 4u32.to_be_bytes().to_vec()),
-            (
-                sso::REGISTER,
-                [codec::uint(1, 0), codec::uint(4, 120)].concat(),
-            ),
-            (sso::D2_HEARTBEAT, codec::uint(3, 120)),
-        ] {
+    async fn awaiting(&self, pending: &str) -> (TcpStream, u32) {
+        timeout(Duration::from_secs(3), async {
+            let mut peer = self.listener.accept().await.unwrap().0;
+            for (command, body) in [
+                (sso::ALIVE, 4u32.to_be_bytes().to_vec()),
+                (
+                    sso::REGISTER,
+                    [codec::uint(1, 0), codec::uint(4, 120)].concat(),
+                ),
+            ] {
+                let (seq, actual) = request(&mut peer).await;
+                assert_eq!(command, actual);
+                if command == pending {
+                    return (peer, seq);
+                }
+                peer.write_all(&response(command, seq, body, UIN))
+                    .await
+                    .unwrap();
+            }
             let (seq, actual) = request(&mut peer).await;
-            assert_eq!(command, actual);
-            peer.write_all(&response(command, seq, body, UIN))
-                .await
-                .unwrap();
-        }
+            assert_eq!(actual, sso::D2_HEARTBEAT);
+            assert_eq!(actual, pending);
+            (peer, seq)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn received(&self, count: u64) {
+        let traffic = self.account.traffic.lock().unwrap().clone().unwrap();
+        timeout(Duration::from_secs(2), async {
+            while traffic.snapshot()["received_packets"] != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn online(&mut self) -> TcpStream {
+        let (mut peer, seq) = self.awaiting(sso::D2_HEARTBEAT).await;
+        peer.write_all(&response(sso::D2_HEARTBEAT, seq, codec::uint(3, 120), UIN))
+            .await
+            .unwrap();
         self.state("online-verified").await;
         peer
+    }
+
+    async fn kicked(mut self, was_online: bool) {
+        let started = Instant::now();
+        let result = tokio::select! {
+            biased;
+            next = self.listener.accept() => {
+                let _peer = next.unwrap();
+                panic!("踢下线后再次拨号，generation={}", self.account.status().await.generation);
+            }
+            result = timeout(Duration::from_secs(19), &mut self.result) => result.unwrap().unwrap(),
+        };
+        assert_eq!(result.unwrap_err().code, "ACCOUNT_KICKED");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "不应等待握手超时"
+        );
+        // 账号任务已退出，再检查监听队列，覆盖第一次退避及其抖动。
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(2), self.listener.accept())
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        let status = self.account.status().await;
+        assert_eq!(status.generation, 1);
+        assert_eq!(status.reconnects, 0);
+        assert_eq!(status.received_messages, 0);
+        assert_eq!(status.heartbeat_count, u64::from(was_online));
+        if was_online {
+            let notice = self.notices.try_recv().unwrap();
+            assert_eq!(notice["notice_type"], "bot_offline");
+            assert_eq!(notice["code"], "ACCOUNT_KICKED");
+        }
+        assert!(self.notices.is_empty());
+        self.account.stop().await.unwrap();
+    }
+}
+
+const KICK: &str = "StatusService.KickNT";
+
+#[tokio::test]
+async fn kick_during_register_interrupts_an_open_socket() {
+    let h = Harness::start().await;
+    let (mut peer, _) = h.awaiting(sso::REGISTER).await;
+    peer.write_all(&response(KICK, 100, vec![], UIN))
+        .await
+        .unwrap();
+    h.kicked(false).await;
+}
+
+#[tokio::test]
+async fn kick_during_first_heartbeat_interrupts_an_open_socket() {
+    let h = Harness::start().await;
+    let (mut peer, _) = h.awaiting(sso::D2_HEARTBEAT).await;
+    peer.write_all(&response(KICK, 100, vec![], UIN))
+        .await
+        .unwrap();
+    h.kicked(false).await;
+}
+
+#[tokio::test]
+async fn kick_during_first_heartbeat_survives_eof() {
+    let h = Harness::start().await;
+    let (mut peer, _) = h.awaiting(sso::D2_HEARTBEAT).await;
+    peer.write_all(&response(KICK, 100, vec![], UIN))
+        .await
+        .unwrap();
+    peer.shutdown().await.unwrap();
+    h.kicked(false).await;
+}
+
+#[tokio::test]
+async fn kick_behind_pushes_precedes_a_coalesced_first_heartbeat_reply() {
+    let h = Harness::start().await;
+    let (mut peer, seq) = h.awaiting(sso::D2_HEARTBEAT).await;
+    peer.write_all(
+        &[
+            response(sso::PUSH, 100, message(), UIN),
+            response(KICK, 101, vec![], UIN),
+            response(sso::D2_HEARTBEAT, seq, codec::uint(3, 120), UIN),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    h.kicked(false).await;
+}
+
+#[tokio::test]
+async fn kick_in_full_queue_tail_wins_over_request_timeout() {
+    let h = Harness::start().await;
+    let (mut peer, _) = h.awaiting(sso::D2_HEARTBEAT).await;
+    // 先让请求只剩 300 毫秒，再填满 32 个推送槽。尾帧已读完，入队宽限期还有 500 毫秒。
+    let mut frames: Vec<_> = (100..132)
+        .flat_map(|seq| response(sso::PUSH, seq, message(), UIN))
+        .collect();
+    frames.extend(response(KICK, 132, vec![], UIN));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(14_700)).await;
+    tokio::time::resume();
+    peer.write_all(&frames).await.unwrap();
+    h.received(2 + 32 + 1).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(350)).await;
+    tokio::time::resume();
+    h.kicked(false).await;
+}
+
+#[tokio::test]
+async fn kick_after_verification_publishes_exactly_one_offline_notice() {
+    let mut h = Harness::start().await;
+    let mut peer = timeout(Duration::from_secs(3), h.online()).await.unwrap();
+    peer.write_all(&response(KICK, 100, vec![], UIN))
+        .await
+        .unwrap();
+    h.kicked(true).await;
+}
+
+#[tokio::test]
+async fn first_heartbeat_timeout_reconnects_with_or_without_a_wrong_account_kick() {
+    for wrong_account in [false, true] {
+        let mut h = Harness::start().await;
+        let (mut peer, _) = h.awaiting(sso::D2_HEARTBEAT).await;
+        if wrong_account {
+            peer.write_all(&response(KICK, 100, vec![], "87654321"))
+                .await
+                .unwrap();
+            h.received(3).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        let retry = timeout(Duration::from_secs(2), h.state("reconnecting"))
+            .await
+            .unwrap();
+        assert_eq!(retry.data["code"], "REQUEST_TIMEOUT");
+        assert_eq!(retry.data["attempt"], 1);
+        let _next = timeout(Duration::from_secs(4), h.online()).await.unwrap();
+        assert_eq!(h.account.online_generation(), Some(2));
+        assert!(h.notices.is_empty());
+        h.account.stop().await.unwrap();
+        h.result.await.unwrap().unwrap();
     }
 }
 
