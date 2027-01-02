@@ -1201,13 +1201,10 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
     if segments.is_empty() && unsupported_fields.is_empty() {
         unsupported_fields.push(0);
     }
+    let is_group = group_uin.is_some();
     Ok(Message {
         event_id: hex::encode(Sha256::digest(raw)),
-        kind: if group_uin.is_some() {
-            "group"
-        } else {
-            "private"
-        },
+        kind: if is_group { "group" } else { "private" },
         sender_uin,
         sender_uid,
         sub_app_id,
@@ -1228,6 +1225,8 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
             code: "MESSAGE_FORMAT",
         })?,
         nt_sequence: codec::scalar(&head, 11)?
+            // 私聊仅正数可作为 NT 漫游序号；群消息保留原始值。
+            .filter(|n| is_group || *n > 0)
             .map(u32::try_from)
             .transpose()
             .map_err(|_| Error {

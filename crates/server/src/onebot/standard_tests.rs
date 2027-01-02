@@ -20,6 +20,62 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>, Record) {
 }
 
 #[tokio::test]
+async fn private_nt_receipt_and_incomplete_push_publish_once_before_history_backfill() {
+    use tokio::sync::broadcast::error::TryRecvError;
+    use tong_runtime::core::codec::{bytes as b, uint as u};
+
+    for nt in [Some(333), None, Some(0)] {
+        let (_temp, app, record) = fixture().await;
+        let root = app.manager().unwrap().root_for(&record);
+        let db = messages::Database::new(&root);
+        let mut events = app
+            .events
+            .scoped(&record.id.to_string())
+            .onebot_events(&record.uin);
+        // 仅模拟本地索引输入，不改变协议层对缺少有效序号的发送结果判定。
+        let sent = json!({"post_type":"message_sent","message_type":"private","target_id":42,
+            "self_id":12345678,"user_id":12345678,"time":100,"client_sequence":22,
+            "message_random":77,"nt_sequence":nt,"message":[]});
+        let id = save_sent(&app, &record, "sent", sent, 42).unwrap();
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["post_type"], "message_sent");
+        assert_eq!(event["message_id"], id);
+        assert_eq!(event["nt_sequence"], json!(nt.filter(|n| *n > 0)));
+        assert_eq!(event["message_seq"], 22);
+
+        let push = core::message::decode(
+            &[
+                b(1, [u(1, 12345678), u(5, 42)].concat()),
+                b(2, [u(1, 166), u(4, 77), u(5, 22), u(6, 100)].concat()),
+                b(3, b(1, b(2, b(1, b(1, "测试"))))),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(
+            messages::receive(&root, &record.uin, &push)
+                .unwrap()
+                .is_none()
+        );
+        let mut history = push.clone();
+        history.nt_sequence = Some(333);
+        let row = messages::history_message(&root, &record.uin, &history).unwrap();
+        assert_eq!(row["message_id"], id);
+        assert_eq!(row["nt_sequence"], 333);
+        db.close_idle();
+        assert!(
+            messages::receive(&root, &record.uin, &push)
+                .unwrap()
+                .is_none()
+        );
+        let saved = messages::history(&root, "private", 42, 0, 2, true).unwrap();
+        assert_eq!(saved["messages"], json!([row]));
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        app.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn private_reply_mentions_pass_preflight_without_group_uid_resolution() {
     let (_temp, app, record) = fixture().await;
     for (action, route) in [

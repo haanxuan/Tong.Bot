@@ -105,17 +105,22 @@ async fn mark_online(account: &Account) {
 }
 
 fn private_message(sequence: u64, name: Option<&str>) -> Message {
+    private_with_nt(sequence, name, None)
+}
+
+fn private_with_nt(sequence: u64, name: Option<&str>, nt: Option<u64>) -> Message {
     let mut route = [u(1, SENDER.into()), u(5, OWNER.parse().unwrap())].concat();
     if let Some(name) = name {
         route.extend(b(7, b(6, name)));
     }
+    let mut head = [u(1, 166), u(4, sequence), u(5, sequence), u(6, 100)].concat();
+    if let Some(nt) = nt {
+        head.extend(u(11, nt));
+    }
     core::message::decode(
         &[
             b(1, route),
-            b(
-                2,
-                [u(1, 166), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
-            ),
+            b(2, head),
             b(3, b(1, b(2, b(1, b(1, "测试消息"))))),
         ]
         .concat(),
@@ -834,4 +839,79 @@ async fn history_is_silent_and_only_one_real_push_survives_reconnect() {
         }
     }
     assert_eq!(account.status().await.received_messages, 2);
+}
+
+#[tokio::test]
+async fn private_nt_history_and_live_push_share_one_persistent_publication() {
+    use crate::messages;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    for (history_nt, live_nt) in [
+        (Some(333), Some(0)),
+        (Some(0), Some(333)),
+        (Some(333), None),
+        (None, Some(333)),
+        (Some(333), Some(333)),
+        (Some(333), Some(334)),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private");
+        let account = Account::new(root.clone(), Events::new(), false);
+        let mut output = account.events.onebot_events(OWNER);
+        let history = private_with_nt(22, None, history_nt);
+        let row = messages::history_message(&root, OWNER, &history).unwrap();
+        let id = row["message_id"].as_i64().unwrap();
+        assert_eq!(row["nt_sequence"], json!(history_nt.filter(|n| *n > 0)));
+        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+        account._database.close_idle();
+
+        let mut live = private_with_nt(22, None, live_nt);
+        let mut seen = RecentIds::default();
+        if live_nt == Some(334) {
+            let conflict = messages::receive(&root, OWNER, &live);
+            assert_eq!(
+                conflict.as_ref().unwrap_err().code,
+                "MESSAGE_IDENTITY_CONFLICT"
+            );
+            account
+                .publish_received(OWNER, 1, &live, conflict, &mut seen)
+                .await;
+            assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+            assert_eq!(messages::get(&root, id).unwrap(), row);
+            // 冲突不能消耗首次发布机会，随后到达的正确消息仍能发布。
+            live = history.clone();
+        }
+        let stored = messages::receive(&root, OWNER, &live);
+        assert!(stored.is_ok(), "{history_nt:?} → {live_nt:?}: {stored:?}");
+        account
+            .publish_received(OWNER, 1, &live, stored, &mut seen)
+            .await;
+        let event = output.try_recv().unwrap();
+        assert_eq!(event["post_type"], "message");
+        assert_eq!(event["message_id"], id);
+        assert_eq!(event["nt_sequence"], 333);
+        assert_eq!(event["message_seq"], 22);
+        assert_eq!(event["client_sequence"], 22);
+        assert!(messages::receive(&root, OWNER, &live).unwrap().is_none());
+        let replay = messages::history_message(&root, OWNER, &history).unwrap();
+        assert_eq!(replay["message_id"], id);
+        assert_eq!(replay["nt_sequence"], 333);
+
+        // 关库并清空内存去重状态，确保去重来自持久化的发布记录。
+        account._database.close_idle();
+        account
+            .receive_message(&root, OWNER, 2, live, &mut RecentIds::default())
+            .await;
+        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+        let saved = messages::history(&root, "private", SENDER.into(), 0, 2, true).unwrap();
+        assert_eq!(saved["messages"], json!([replay]));
+        assert_eq!(
+            messages::private_history_anchor(&root, SENDER, 22, false).unwrap(),
+            (id, 333)
+        );
+        assert_eq!(
+            messages::private_history_anchor(&root, SENDER, 333, true).unwrap(),
+            (id, 333)
+        );
+    }
 }

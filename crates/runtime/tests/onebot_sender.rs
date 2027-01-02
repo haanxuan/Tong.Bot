@@ -308,6 +308,86 @@ fn private_push_without_nt_keeps_receipt_and_does_not_compare_unrelated_sequence
 }
 
 #[test]
+fn private_nt_zero_is_unknown_without_changing_group_sequences() {
+    for (kind, route, expected) in [
+        (166, u(5, OWNER.parse().unwrap()), None),
+        (82, b(8, u(1, 123456)), Some(0)),
+    ] {
+        let msg = message::decode(
+            &[
+                b(1, [u(1, SENDER), route].concat()),
+                b(
+                    2,
+                    [u(1, kind), u(4, 77), u(5, 22), u(6, 100), u(11, 0)].concat(),
+                ),
+                b(3, b(1, b(2, b(1, b(1, "测试"))))),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(msg.nt_sequence, expected);
+        assert_eq!(msg.sequence, "22");
+        assert_eq!(msg.client_sequence, 22);
+    }
+}
+
+#[test]
+fn private_nt_zero_in_an_existing_row_can_be_filled_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let db = messages::Database::new(&root);
+    let mut msg = private_message(22);
+    let history = messages::history_message(&root, OWNER, &msg).unwrap();
+    let id = history["message_id"].as_i64().unwrap();
+    db.close_idle();
+    // 模拟当前版本已落库的显式零值，不依赖新版写入时的处理。
+    let conn = rusqlite::Connection::open(root.join("messages.sqlite")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE messages SET event=json_set(event,'$.nt_sequence',0) WHERE id=?1",
+            [id],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    assert_eq!(
+        messages::private_history_anchor(&root, SENDER as u32, 22, false)
+            .unwrap_err()
+            .code,
+        "HISTORY_NT_SEQUENCE_MISSING"
+    );
+    msg.nt_sequence = Some(333);
+    let live = messages::receive(&root, OWNER, &msg).unwrap().unwrap();
+    assert_eq!(live["message_id"], id);
+    assert_eq!(live["nt_sequence"], 333);
+    db.close_idle();
+    assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+    assert_eq!(messages::get(&root, id).unwrap()["nt_sequence"], 333);
+}
+
+#[test]
+fn private_nt_self_push_alias_cannot_erase_a_known_sequence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let mut msg = private_message(22);
+    msg.sender_uin = Some(OWNER.into());
+    msg.recipient_uin = Some(SENDER.to_string());
+    msg.nt_sequence = Some(333);
+    let history = messages::history_message(&root, OWNER, &msg).unwrap();
+    // 完整消息号不同，但低 32 位随机数及客户端序号一致，走自身消息别名匹配。
+    msg.message_id = ((1u64 << 32) | 22).to_string();
+    msg.nt_sequence = Some(0);
+    let event = messages::receive(&root, OWNER, &msg).unwrap().unwrap();
+    assert_eq!(event["post_type"], "message_sent");
+    assert_eq!(event["message_id"], history["message_id"]);
+    assert_eq!(event["nt_sequence"], 333);
+    assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+    let id = event["message_id"].as_i64().unwrap();
+    assert_eq!(messages::get(&root, id).unwrap()["nt_sequence"], 333);
+}
+
+#[test]
 fn version_three_rows_are_not_replayed_and_new_history_survives_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private");

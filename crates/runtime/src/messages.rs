@@ -159,7 +159,17 @@ pub fn record_sent(
     Ok(Some((event, publish)))
 }
 
+// 私聊 NT 序号为零等同于缺失。回执和已存记录不一定经过当前解码器。
+fn normalize_private_nt(event: &mut Value) -> bool {
+    let zero = event["message_type"] == "private" && event["nt_sequence"] == 0;
+    if zero {
+        event["nt_sequence"] = Value::Null;
+    }
+    zero
+}
+
 fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<(Value, Change)> {
+    normalize_private_nt(&mut event);
     let existing: Option<(i64, String)> = tx
         .prepare_cached(
             "SELECT m.id,m.event FROM messages m WHERE m.identity=?1
@@ -170,9 +180,10 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
         .optional()
         .map_err(db_error)?;
     if let Some((id, raw)) = existing {
-        let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
+        let mut old: Value = serde_json::from_str(&raw).map_err(|_| Error {
             code: "MESSAGE_INDEX_INVALID",
         })?;
+        let normalized = normalize_private_nt(&mut old);
         crate::core::check(
             ["message_random", "qq_message_uid", "nt_sequence"]
                 .iter()
@@ -203,7 +214,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                 merged[key] = event[key].clone();
             }
         }
-        if merged != old {
+        if normalized || merged != old {
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
                 params![merged.to_string(), id],
@@ -250,11 +261,10 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             if let Some(id) = old.get("sub_appid") {
                 event["sub_appid"] = id.clone();
             }
+            // 别名可能来自回执，也可能是另一份自身推送；选择正文时不能丢失已知序号。
+            let old_nt = old["nt_sequence"].as_i64().filter(|n| *n > 0);
             if old["post_type"] == "message_sent" && event["post_type"] == "message" {
                 event["client_sequence"] = old["client_sequence"].clone();
-                if private && event["nt_sequence"].as_u64().unwrap_or(0) == 0 {
-                    event["nt_sequence"] = old["nt_sequence"].clone();
-                }
                 if old["message"].as_array().map_or(0, Vec::len)
                     > event["message"].as_array().map_or(0, Vec::len)
                 {
@@ -265,9 +275,9 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                 let client = event["client_sequence"].clone();
                 event = old;
                 event["client_sequence"] = client;
-                if private && event["nt_sequence"].as_u64().unwrap_or(0) == 0 {
-                    event["nt_sequence"] = sequence.into();
-                }
+            }
+            if private {
+                event["nt_sequence"] = sequence.or(old_nt).into();
             }
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
