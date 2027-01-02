@@ -1,6 +1,11 @@
 //! Prepare a saved D2 session without a KeyExchange/EasyLogin round trip.
 use super::*;
 
+pub(crate) struct SavedAttempt {
+    pub tcp_first: bool,
+    pub signing: bool,
+}
+
 pub(crate) async fn restore(
     store: &Store,
     endpoint: &crate::remote::Endpoint,
@@ -8,6 +13,7 @@ pub(crate) async fn restore(
     cancel: &CancellationToken,
     generation: u64,
     address: &str,
+    attempt: &mut SavedAttempt,
 ) -> Result<(crate::remote::Context, ReadyConnection)> {
     let prepare_at = tokio::time::Instant::now();
     let device = crate::device::Device::load(store)?;
@@ -33,11 +39,12 @@ pub(crate) async fn restore(
         generation,
         Some(key),
         cancel,
-        prepare::timed(
-            profile,
-            "saved_signer_open",
-            crate::remote::cancellable(cancel, endpoint.open_saved(&device, uin)),
-        ),
+        attempt.tcp_first,
+        prepare::timed(profile, "saved_signer_open", async {
+            // 在签名准备实际开始时标记，慢签名后刷新空闲连接失败也不能漏计。
+            attempt.signing = true;
+            crate::remote::cancellable(cancel, endpoint.open_saved(&device, uin)).await
+        }),
     )
     .await?;
     let result = async {

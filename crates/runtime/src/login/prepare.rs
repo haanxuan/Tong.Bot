@@ -17,7 +17,7 @@ pub(super) async fn open_connection_at(
     cancel: &CancellationToken,
     open: impl Future<Output = Result<crate::remote::Context>>,
 ) -> Result<(crate::remote::Context, Connection)> {
-    open_connection_with_key(profile, address, generation, None, cancel, open).await
+    open_connection_with_key(profile, address, generation, None, cancel, false, open).await
 }
 
 pub(super) async fn open_connection_with_key(
@@ -26,10 +26,16 @@ pub(super) async fn open_connection_with_key(
     generation: u64,
     key: Option<[u8; 16]>,
     cancel: &CancellationToken,
+    tcp_first: bool,
     open: impl Future<Output = Result<crate::remote::Context>>,
 ) -> Result<(crate::remote::Context, Connection)> {
-    let (mut signer, mut conn) =
-        prepare(open, connect_at(profile, address, generation, key, cancel)).await?;
+    let connect = connect_at(profile, address, generation, key, cancel);
+    let (mut signer, mut conn) = if tcp_first {
+        // 保存账号重试时复用这条连接，不额外探测，也不提前请求签名服务。
+        open_on_socket(connect.await?, open).await?
+    } else {
+        prepare(open, connect).await?
+    };
     // Slow signing can outlive the peer's anonymous idle timeout. Refresh only
     // this unused socket, before attaching the owner or sending any QQ packet.
     if conn.cancelled().is_cancelled() || conn.idle().await > Duration::from_secs(10) {
@@ -63,19 +69,23 @@ pub(super) async fn prepare(
                 }
             }
         }
-        conn = &mut connect => {
-            let conn = conn?;
-            match open.await {
-                Ok(signer) => Ok((signer, conn)),
-                Err(error) => {
-                    conn.close().await;
-                    Err(error)
-                }
-            }
-        }
+        conn = &mut connect => open_on_socket(conn?, open).await,
     }
     // If opening an owner is still pending when TCP fails, its existing
     // abandoned-consumer cleanup reconciles creation and releases that owner.
+}
+
+async fn open_on_socket(
+    conn: Connection,
+    open: impl Future<Output = Result<crate::remote::Context>>,
+) -> Result<(crate::remote::Context, Connection)> {
+    match open.await {
+        Ok(signer) => Ok((signer, conn)),
+        Err(error) => {
+            conn.close().await;
+            Err(error)
+        }
+    }
 }
 
 pub(super) async fn timed<T>(

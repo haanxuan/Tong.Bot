@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_SIGNING_FAILURES: u8 = 5;
+
 pub(super) fn require_d2(
     response: &sso::Response,
     session: &Session,
@@ -104,13 +106,21 @@ impl Account {
         self.state("restoring", "SAVED_TICKETS_CONNECTING").await;
         let generation = self.status.lock().unwrap().generation + 1;
         let mut delay = 1;
+        let mut signing_failures = 0;
+        let mut tcp_first = false;
         let (signer, connection) = loop {
+            // 首拨仍并行。后续先连 QQ，纯拨号失败不消耗签名次数，也不清零。
+            let mut attempt = crate::login::SavedAttempt {
+                tcp_first,
+                signing: false,
+            };
             let result = crate::remote::cancellable(cancel, async {
                 let endpoint = self.endpoint.as_ref().unwrap();
                 let device = crate::device::Device::load(store)?;
-                // Reconcile a lost creation/close receipt before opening a new
-                // owner. A retry must not steal an existing signing context.
-                endpoint.settle_creation(&device).await?;
+                // 未完成的签名回执必须先对账；对账本身失败也算一次。
+                let settled = endpoint.settle_creation(&device).await;
+                attempt.signing = !matches!(settled, Ok(false));
+                settled?;
                 Box::pin(crate::login::restore(
                     store,
                     endpoint,
@@ -118,6 +128,7 @@ impl Account {
                     cancel,
                     generation,
                     &self.address,
+                    &mut attempt,
                 ))
                 .await
             })
@@ -137,11 +148,32 @@ impl Account {
                                 | "SIGNING_SERVER_TIMEOUT"
                         ) =>
                 {
-                    self.state("restoring", error.code).await;
+                    if attempt.signing {
+                        signing_failures += 1;
+                    }
+                    if signing_failures >= MAX_SIGNING_FAILURES {
+                        self.events.publish("system", json!({
+                            "code": error.code,
+                            "summary": format!("保存账号启动时，涉及签名服务的连接已失败 {signing_failures} 次，本轮停止。请检查网络和签名服务后手动启动。"),
+                        }));
+                        return Err(error);
+                    }
+                    let wait = Duration::from_secs(delay) + crate::remote::jitter(500);
+                    {
+                        let mut status = self.status.lock().unwrap();
+                        let mut data = self.state_data(&mut status, "restoring", error.code);
+                        data["signingRequired"] = json!(attempt.signing);
+                        data["signingFailures"] = json!(signing_failures);
+                        data["signingFailureLimit"] = json!(MAX_SIGNING_FAILURES);
+                        data["retryAfterMs"] = json!(wait.as_millis());
+                        data["retryAfterSeconds"] = json!(wait.as_secs());
+                        self.events.publish("account", data);
+                    }
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(delay)+crate::remote::jitter(500)) => {},
+                        _ = tokio::time::sleep(wait) => {},
                     }
+                    tcp_first = true;
                     delay = (delay * 2).min(30);
                 }
                 Err(error) => return Err(error),

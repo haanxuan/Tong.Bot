@@ -472,6 +472,10 @@ impl Account {
         self.publish_state(&mut self.status.lock().unwrap(), state, code);
     }
     fn publish_state(&self, s: &mut Status, state: &str, code: &str) {
+        let data = self.state_data(s, state, code);
+        self.events.publish("account", data);
+    }
+    fn state_data(&self, s: &mut Status, state: &str, code: &str) -> serde_json::Value {
         s.state = state.into();
         s.code = code.into();
         if state != "online-verified" {
@@ -479,7 +483,7 @@ impl Account {
         }
         let mut data = json!(*s);
         data["uin"] = json!(self.expected_uin.read().unwrap().clone());
-        self.events.publish("account", data);
+        data
     }
     fn publish_offline_notice(&self, uin: &str, code: &'static str, at: Option<u64>) {
         let reason = match code {

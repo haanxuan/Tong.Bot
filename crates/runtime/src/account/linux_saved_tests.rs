@@ -8,6 +8,8 @@ const DEVICE: &str = "1234567890abcdef1234567890abcdef";
 #[path = "password_tests.rs"]
 mod password_tests;
 
+mod preparation_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     FreshToken,

@@ -17,7 +17,7 @@ mod verification;
 pub(crate) use easy::resume;
 pub(crate) use easy::{DeviceUi, resume_device};
 pub(crate) use password::{Credentials, perform_password};
-pub(crate) use saved::restore;
+pub(crate) use saved::{SavedAttempt, restore};
 pub(crate) use verification::Verification;
 pub use verification::{Answer, Challenge};
 /// A prepared socket with a D2 decoder, held at the EasyLogin or Alive reply

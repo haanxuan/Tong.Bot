@@ -320,6 +320,20 @@ impl LogRecord {
                 {
                     log.level = "ERROR";
                     log.summary = "账号运行失败，已停止".into();
+                } else if state == "restoring"
+                    && let Some(required) = d["signingRequired"].as_bool()
+                {
+                    log.level = "WARN";
+                    let wait = number(d, "retryAfterSeconds");
+                    log.summary = if required {
+                        format!(
+                            "保存账号启动失败，涉及签名服务的失败次数 {}/{}，约 {wait} 秒后重试",
+                            number(d, "signingFailures"),
+                            number(d, "signingFailureLimit")
+                        )
+                    } else {
+                        format!("QQ 连接失败，本次未请求签名服务，约 {wait} 秒后重试")
+                    };
                 } else if state == "reconnecting" {
                     log.level = "WARN";
                     if let Some(attempt) = d["attempt"].as_u64() {
@@ -507,6 +521,9 @@ impl LogRecord {
             "attempt",
             "maxAttempts",
             "retryAfterSeconds",
+            "signingRequired",
+            "signingFailures",
+            "signingFailureLimit",
             "delivery",
             "method",
             "route",

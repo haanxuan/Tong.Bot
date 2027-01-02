@@ -136,14 +136,15 @@ impl Endpoint {
     }
     /// Settle a creation whose HTTP response was lost before an owner existed.
     /// Never remove a live owner's lease or issue another creation blindly.
-    pub(crate) async fn settle_creation(&self, device: &crate::device::Device) -> Result<()> {
+    /// 返回是否涉及旧签名请求对账，供启动阶段区分纯 QQ 拨号失败。
+    pub(crate) async fn settle_creation(&self, device: &crate::device::Device) -> Result<bool> {
         let label = device
             .sdk_device_label
             .as_deref()
             .unwrap_or(&device.device_id);
         let request = self.owners.lock().unwrap().get(label).cloned();
         let Some(request) = request else {
-            return Ok(());
+            return Ok(false);
         };
         if request.is_close() {
             request.retry_receipt(self).await;
@@ -153,7 +154,7 @@ impl Endpoint {
                 Err(e) => return Err(e),
             }
             self.owners.lock().unwrap().remove(label);
-            return Ok(());
+            return Ok(true);
         }
         let path = request.path.as_str();
         check(
@@ -189,7 +190,7 @@ impl Endpoint {
             Err(e) => return Err(e),
         }
         self.owners.lock().unwrap().remove(label);
-        Ok(())
+        Ok(true)
     }
     async fn boot_id(&self, attempt: u8) -> Result<String> {
         let value = tong::http::get(self, "/healthz", attempt).await?;
