@@ -34,13 +34,14 @@ impl Harness {
         let cancel = CancellationToken::new();
         *account.cancel.lock().await = cancel.clone();
         let this = account.clone();
-        *account.task.lock().await = Some(tokio::spawn(async move {
+        let task = crate::messages::Database::inherit_jobs(async move {
             let store = Store::acquire(&this.root).unwrap();
             this.status.lock().unwrap().running = true;
             let outcome = this.run(session, &store, &cancel, None, None).await;
             this.status.lock().unwrap().running = false;
             let _ = done.send(outcome);
-        }));
+        });
+        *account.task.lock().await = Some(tokio::spawn(task));
         Self {
             _dir: dir,
             uin,

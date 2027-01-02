@@ -103,19 +103,22 @@ impl<'a> Pending<'a> {
         );
         let draining = deadline.get().is_some();
         let end = Instant::now() + STORE_BUDGET;
-        messages::run_inbox(deadline, store.root.clone(), move |root| {
-            let _store = store;
-            let db = messages::MemberStore { root, end };
-            if !draining
-                && n.kind == "group_increase"
-                && n.member != own_uid
-                && db.uin_for(&n.member)?.is_none()
-            {
-                return Ok(Prepared::Missing(n, budget));
-            }
-            let _budget = budget;
-            db.notify(&owner, &own_uid, n).map(Prepared::Done)
-        })
+        async move {
+            let mut member = Some((n, budget));
+            messages::MemberStore::before_write(&store, &deadline, end, move |db| {
+                let (n, _) = member.as_ref().unwrap();
+                if !draining
+                    && n.kind == "group_increase"
+                    && n.member != own_uid
+                    && db.uin_for(&n.member)?.is_none()
+                {
+                    let (n, budget) = member.take().unwrap();
+                    return Ok(Prepared::Missing(n, budget));
+                }
+                db.notify(&owner, &own_uid, n).map(Prepared::Done)
+            })
+            .await
+        }
         .boxed()
     }
 
@@ -183,26 +186,32 @@ impl<'a> Pending<'a> {
         // 身份落库和整批通知只分一份等待预算，重试不回到网络补查阶段。
         let end = Instant::now() + STORE_BUDGET;
         let commit = async move {
-            let result = match resolved {
+            let identity = match resolved {
                 Err(error) => Err(error),
-                Ok(uin) => {
-                    messages::run_inbox(deadline, store.root.clone(), move |root| {
-                        // 补查本身只读；身份写入与通知共用收件箱的串行提交出口。
-                        let _store = store;
-                        let db = messages::MemberStore { root, end };
-                        if let Some(uin) = uin {
-                            db.remember_identity(&uid, uin)?;
-                        }
-                        Ok(batch
-                            .notices
-                            .into_iter()
-                            .map(|(n, _budget)| db.notify(&owner, &own_uid, n))
-                            .collect())
+                Ok(None) => Ok(()),
+                Ok(Some(uin)) => {
+                    messages::MemberStore::before_write(&store, &deadline, end, move |db| {
+                        db.remember_identity(&uid, uin)
                     })
                     .await
                 }
             };
-            result.unwrap_or_else(|e| vec![Err(e); count])
+            if let Err(error) = identity {
+                return vec![Err(error); count];
+            }
+            // 重试只针对当前一项，既不重写身份，也不重做已完成的通知。
+            let mut events = Vec::with_capacity(count);
+            for member in batch.notices {
+                let (owner, own_uid) = (owner.clone(), own_uid.clone());
+                let result =
+                    messages::MemberStore::before_write(&store, &deadline, end, move |db| {
+                        let (n, _budget) = &member;
+                        db.notify(&owner, &own_uid, n)
+                    })
+                    .await;
+                events.push(result);
+            }
+            events
         };
         Some((count, commit.boxed()))
     }

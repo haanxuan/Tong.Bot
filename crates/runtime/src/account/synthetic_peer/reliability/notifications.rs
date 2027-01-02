@@ -2,6 +2,8 @@
 use super::*;
 use crate::core::codec::{bytes as b, uint as u};
 
+mod contention;
+
 const GROUP: u32 = 123456;
 const HOLD: Duration = Duration::from_millis(700);
 const LIMIT: Duration = Duration::from_millis(400);

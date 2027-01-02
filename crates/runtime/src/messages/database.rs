@@ -30,8 +30,9 @@ pub(crate) async fn run_inbox<T: Send + 'static>(
 
 type Pools = Mutex<HashMap<PathBuf, Weak<Pool>>>;
 static POOLS: OnceLock<Pools> = OnceLock::new();
+const IDLE_LIMIT: usize = 16;
 static IDLE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(IDLE_LIMIT)));
 struct Idle {
     at: Instant,
     connection: Connection,
@@ -41,6 +42,8 @@ struct Pool {
     idle: Mutex<Option<Idle>>,
     #[cfg(test)]
     running: Arc<()>,
+    #[cfg(test)]
+    idle_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -57,6 +60,11 @@ impl Database {
                 idle: Mutex::new(None),
                 #[cfg(test)]
                 running: Arc::new(()),
+                // 缓存名额跟随临时目录，阻塞线程归还连接时无需依赖任务局部变量。
+                #[cfg(test)]
+                idle_slots: TEST_IDLE_SLOTS
+                    .try_with(Arc::clone)
+                    .unwrap_or_else(|_| IDLE_SLOTS.clone()),
             });
             pools.insert(key, Arc::downgrade(&pool));
             pool
@@ -126,8 +134,12 @@ impl Drop for Lease {
             return;
         }
         let mut idle = self.pool.idle.lock().unwrap();
+        #[cfg(not(test))]
+        let slots = &*IDLE_SLOTS;
+        #[cfg(test)]
+        let slots = &self.pool.idle_slots;
         if idle.is_none()
-            && let Ok(slot) = IDLE_SLOTS.clone().try_acquire_owned()
+            && let Ok(slot) = slots.clone().try_acquire_owned()
         {
             *idle = Some(Idle {
                 at: Instant::now(),
@@ -154,8 +166,8 @@ pub(super) fn open(root: &Path) -> Result<Lease> {
 }
 
 pub(crate) struct MemberStore<'a> {
-    pub(crate) root: &'a Path,
-    pub(crate) end: tokio::time::Instant,
+    root: &'a Path,
+    end: tokio::time::Instant,
 }
 
 impl MemberStore<'_> {
@@ -165,47 +177,62 @@ impl MemberStore<'_> {
             .min(inbox_wait())
     }
 
-    // 每次最多等 5 秒；两次完整等待后只可用剩余预算，过期仅允许首次无等待尝试。
-    fn before_write<T>(
-        &self,
-        mut attempt: impl FnMut(Duration) -> ReceiveResult<T>,
-    ) -> ReceiveResult<T> {
+    // 每次等锁都是独立的阻塞任务。只有写入前的忙锁才交回原任务重新排队，
+    // 已执行的业务、提交结果不明和阻塞任务异常均不能重放。
+    pub(crate) async fn before_write<T: Send + 'static>(
+        store: &store::Store,
+        deadline: &DrainDeadline,
+        end: tokio::time::Instant,
+        mut attempt: impl FnMut(&MemberStore<'_>) -> ReceiveResult<T> + Send + 'static,
+    ) -> Result<T> {
+        const BACKOFF: Duration = Duration::from_millis(150);
         for i in 0..3 {
-            let wait = self.wait();
-            if i != 0 && wait.is_zero() {
-                break;
+            if i != 0 {
+                // 不占名额退避，让排队账号有机会连续处理通知和下一条消息。
+                let limit = deadline.get().copied().unwrap_or(end).min(end);
+                if tokio::time::Instant::now() + BACKOFF < limit {
+                    tokio::time::sleep(BACKOFF).await;
+                }
+                if tokio::time::Instant::now() >= limit {
+                    break;
+                }
             }
-            match attempt(wait) {
-                Err(ReceiveError::Busy) => continue,
-                result => return result,
+            let held = store.clone();
+            let (result, next) = run_inbox(deadline.clone(), store.root.clone(), move |root| {
+                let _store = held;
+                let db = MemberStore { root, end };
+                // 排队也消耗预算。过期时仅首次尝试可以无等待执行。
+                if i != 0 && db.wait().is_zero() {
+                    return Err(ReceiveError::Busy.into_error());
+                }
+                Ok((attempt(&db), attempt))
+            })
+            .await?;
+            match result {
+                Err(ReceiveError::Busy) => attempt = next,
+                result => return result.map_err(ReceiveError::into_error),
             }
         }
-        Err(ReceiveError::Busy)
+        Err(ReceiveError::Busy.into_error())
     }
 
     fn connect(&self) -> ReceiveResult<Lease> {
-        let mut db = self.before_write(|wait| open_with_timeout(self.root, wait))?;
+        let mut db = open_with_timeout(self.root, self.wait())?;
         db.restore_timeout = true;
+        db.busy_timeout(self.wait()).map_err(db_error)?;
         Ok(db)
     }
 
-    pub(crate) fn uin_for(&self, uid: &str) -> Result<Option<u32>> {
-        let db = self.connect().map_err(ReceiveError::into_error)?;
-        self.before_write(|wait| {
-            db.busy_timeout(wait).map_err(db_error)?;
-            uin_for_on(&db, uid).map_err(ReceiveError::before_write)
-        })
-        .map_err(ReceiveError::into_error)
+    pub(crate) fn uin_for(&self, uid: &str) -> ReceiveResult<Option<u32>> {
+        let db = self.connect()?;
+        uin_for_on(&db, uid).map_err(ReceiveError::before_write)
     }
 
     pub(super) fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> ReceiveResult<T> {
         let db = self.connect()?;
-        // 在写入身份或领取通知前先拿写锁。业务和提交都在重试区外，只执行一次。
-        let tx = self.before_write(|wait| {
-            db.busy_timeout(wait).map_err(db_error)?;
+        let tx =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
-                .map_err(ReceiveError::before_write)
-        })?;
+                .map_err(ReceiveError::before_write)?;
         let value = work(&tx)?;
         tx.busy_timeout(self.wait()).map_err(db_error)?;
         tx.commit()
@@ -270,30 +297,46 @@ const JOB_LIMIT: usize = 8;
 
 #[cfg(test)]
 tokio::task_local! { static TEST_JOB_SLOTS: Arc<tokio::sync::Semaphore>; }
+#[cfg(test)]
+tokio::task_local! { static TEST_IDLE_SLOTS: Arc<tokio::sync::Semaphore>; }
 
 #[cfg(test)]
 impl Database {
-    // 虚拟时钟不能感知其他运行时正在执行的阻塞任务。仅为显式选用的
-    // 测试隔离名额，作用域内的并发、排队和取消仍走同一套限制。
+    // 仅为显式选用的测试隔离名额，作用域内的并发、排队和取消仍走同一套限制。
     pub(crate) async fn with_isolated_jobs<F: Future>(work: F) -> F::Output {
         let slots = Arc::new(tokio::sync::Semaphore::new(JOB_LIMIT));
-        TEST_JOB_SLOTS.scope(slots, work).await
+        let idle = Arc::new(tokio::sync::Semaphore::new(IDLE_LIMIT));
+        TEST_IDLE_SLOTS
+            .scope(idle, TEST_JOB_SLOTS.scope(slots, work))
+            .await
+    }
+
+    // Tokio 新任务不自动继承任务局部变量，模拟账号启动前先捕获这一组名额。
+    pub(crate) fn inherit_jobs<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        TEST_JOB_SLOTS.scope(job_slots(), work)
+    }
+
+    pub(crate) fn available_jobs() -> usize {
+        job_slots().available_permits()
     }
 }
 
-/// Bound queued/running blocking work, not just the number of SQLite handles.
-/// The permit lives inside the job so caller cancellation cannot release it early.
-pub async fn run<T: Send + 'static>(
-    root: PathBuf,
-    work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
-) -> Result<T> {
+fn job_slots() -> Arc<tokio::sync::Semaphore> {
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let slots = SLOTS
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(JOB_LIMIT)))
         .clone();
     #[cfg(test)]
     let slots = TEST_JOB_SLOTS.try_with(Arc::clone).unwrap_or(slots);
-    let permit = slots.acquire_owned().await.map_err(|_| Error {
+    slots
+}
+
+/// 名额随阻塞任务一起释放，调用方被取消也不能提前归还。
+pub async fn run<T: Send + 'static>(
+    root: PathBuf,
+    work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = job_slots().acquire_owned().await.map_err(|_| Error {
         code: "MESSAGE_INDEX_IO",
     })?;
     tokio::task::spawn_blocking(move || {
@@ -313,10 +356,14 @@ pub async fn run<T: Send + 'static>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn member_store_only_retries_busy_before_writing() {
+    #[tokio::test]
+    async fn member_store_only_retries_busy_before_writing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let tmp = tempfile::tempdir().unwrap();
         let root = store::private_directory(&tmp.path().join(".private")).unwrap();
+        let store = store::Store::acquire(&root).unwrap();
+        let deadline = DrainDeadline::default();
         let db = MemberStore {
             root: &root,
             end: tokio::time::Instant::now() + BUSY_TIMEOUT,
@@ -327,15 +374,30 @@ mod tests {
             (rusqlite::ffi::SQLITE_IOERR, 1),
             (rusqlite::ffi::SQLITE_CORRUPT, 1),
         ] {
-            let mut attempts = 0;
-            let result: ReceiveResult<()> = db.before_write(|_| {
-                attempts += 1;
-                let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
-                Err(ReceiveError::before_write(error))
-            });
-            assert_eq!(result.unwrap_err().into_error().code, "MESSAGE_INDEX_IO");
-            assert_eq!(attempts, expected);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            let result: Result<()> =
+                MemberStore::before_write(&store, &deadline, db.end, move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let error =
+                        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+                    Err(ReceiveError::before_write(error))
+                })
+                .await;
+            assert_eq!(result.unwrap_err().code, "MESSAGE_INDEX_IO");
+            assert_eq!(attempts.load(Ordering::Relaxed), expected);
         }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let unknown = MemberStore::before_write(&store, &deadline, db.end, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(ReceiveError::Unknown(Error {
+                code: "MESSAGE_INDEX_IO",
+            }))
+        })
+        .await;
+        assert_eq!(unknown.unwrap_err().code, "MESSAGE_INDEX_IO");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
         let path = root.join("messages.sqlite");
         std::fs::write(&path, [0xff; 256]).unwrap();
         let result: ReceiveResult<()> = db.write(|_| panic!("损坏的数据库不能开始写入"));

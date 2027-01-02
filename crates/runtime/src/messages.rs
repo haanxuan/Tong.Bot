@@ -953,14 +953,14 @@ pub fn notify(
     n: crate::core::message::Notification,
 ) -> Result<Option<Value>> {
     let conn = open(root)?;
-    notify_on(&conn, owner, own_uid, n)
+    notify_on(&conn, owner, own_uid, &n)
 }
 
 fn notify_on(
     conn: &Connection,
     owner: &str,
     own_uid: &str,
-    n: crate::core::message::Notification,
+    n: &crate::core::message::Notification,
 ) -> Result<Option<Value>> {
     let owner = owner.parse::<u32>().map_err(|_| Error {
         code: "ONEBOT_ID_UNRESOLVED",
@@ -988,24 +988,22 @@ fn notify_on(
             }
         }
     }
-    unique_notice(conn, n.identity, event)
+    unique_notice(conn, n.identity.clone(), event)
 }
 
 impl MemberStore<'_> {
-    pub(crate) fn remember_identity(&self, uid: &str, uin: u32) -> Result<()> {
+    pub(crate) fn remember_identity(&self, uid: &str, uin: u32) -> ReceiveResult<()> {
         check_identity(uid, uin)?;
         self.write(|conn| remember_identity_on(conn, uid, uin))
-            .map_err(ReceiveError::into_error)
     }
 
     pub(crate) fn notify(
         &self,
         owner: &str,
         own_uid: &str,
-        n: crate::core::message::Notification,
-    ) -> Result<Option<Value>> {
+        n: &crate::core::message::Notification,
+    ) -> ReceiveResult<Option<Value>> {
         self.write(|conn| notify_on(conn, owner, own_uid, n))
-            .map_err(ReceiveError::into_error)
     }
 }
 pub fn data(mut event: Value) -> Value {
