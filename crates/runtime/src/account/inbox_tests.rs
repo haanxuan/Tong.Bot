@@ -68,6 +68,100 @@ fn snapshot(role: &'static str) -> Arc<Snapshot> {
 }
 
 #[tokio::test]
+async fn full_drain_shares_busy_budget_and_keeps_failed_ids_retryable() {
+    let _shared = TEST_DECODED_BUDGET.read().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (account, store, _rx) = setup(&tmp.path().join(".private/owner"));
+    messages::remember_identity(&store.root, "u_test", USER).unwrap();
+    let db = rusqlite::Connection::open(store.root.join("messages.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut events = account.events.onebot_events(OWNER);
+    let mut inbox = Inbox::new(&account, &store, OWNER, "u_self", 0);
+    let mut seen = RecentIds::default();
+    for n in 1..=CAPACITY {
+        inbox.push(raw(None, n as u64));
+    }
+    assert!(inbox.full());
+    // 不给 64 条消息分别等待五秒的机会，并为账号停止留出清理时间。
+    timeout(Duration::from_secs(17), inbox.drain(vec![], &mut seen))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inbox.len(), 0);
+    assert!(events.is_empty());
+    let metrics = account.diagnostics(&account.status().await);
+    assert_eq!(metrics["messageStoreRetries"], 1);
+    assert_eq!(metrics["messageStoreRetryExhausted"], CAPACITY);
+    assert_eq!(metrics["messageStoreFailed"], CAPACITY);
+    assert_eq!(metrics["messageStoreUnknown"], 0);
+    assert_eq!(metrics["messageStoreRecovered"], 0);
+    assert_eq!(metrics["receivedMessages"], CAPACITY);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    // 最终失败不占用去重权。真实重推仍可提交，紧跟的副本只发布一次。
+    let mut fresh = Inbox::new(&account, &store, OWNER, "u_self", 0);
+    fresh.push(raw(None, 1));
+    fresh.push(raw(None, 1));
+    fresh.drain(vec![], &mut seen).await.unwrap();
+    assert_eq!(events.try_recv().unwrap()["message_seq"], 1);
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn corrupt_index_and_commit_busy_are_not_retried() {
+    let _shared = TEST_DECODED_BUDGET.read().await;
+    for corrupt in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (account, store, _rx) = setup(&tmp.path().join(".private/owner"));
+        let path = store.root.join("messages.sqlite");
+        let reader = if corrupt {
+            std::fs::write(&path, [0xff; 256]).unwrap();
+            None
+        } else {
+            messages::remember_identity(&store.root, "u_test", USER).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            // 读事务允许 BEGIN IMMEDIATE，却阻止提交取得独占锁。
+            db.execute_batch("BEGIN; SELECT count(*) FROM messages")
+                .unwrap();
+            Some(db)
+        };
+        let events = account.events.onebot_events(OWNER);
+        let mut status = account.events.subscribe();
+        let mut inbox = Inbox::new(&account, &store, OWNER, "u_self", 0);
+        inbox.drain_deadline = Some(Instant::now() + Duration::from_millis(500));
+        inbox.push(raw(None, 1));
+        inbox
+            .drain(vec![], &mut RecentIds::default())
+            .await
+            .unwrap();
+        let metrics = account.diagnostics(&account.status().await);
+        assert_eq!(metrics["messageStoreRetries"], 0);
+        assert_eq!(metrics["messageStoreFailed"], 1);
+        assert_eq!(metrics["messageStoreRetryExhausted"], 0);
+        assert_eq!(metrics["messageStoreUnknown"], u64::from(!corrupt));
+        assert_eq!(metrics["receivedMessages"], 1);
+        assert!(events.is_empty());
+        let error = status.try_recv().unwrap();
+        assert_eq!(error.data["state"], "onebot-message-unavailable");
+        assert_eq!(error.data["code"], "MESSAGE_INDEX_IO");
+        if let Some(db) = reader {
+            db.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+        } else {
+            assert_eq!(std::fs::read(path).unwrap(), [0xff; 256]);
+        }
+    }
+}
+
+#[tokio::test]
 #[ignore = "手动测量：模拟名单响应，保留真实收件箱、SQLite 和发布路径"]
 async fn simulate_inbox_workload() {
     let mut times = vec![];
@@ -128,6 +222,7 @@ async fn simulate_inbox_workload() {
 
 #[tokio::test]
 async fn slow_group_does_not_hold_other_chats_and_draining_releases_waiters() {
+    let _exclusive = TEST_DECODED_BUDGET.write().await;
     let tmp = tempfile::tempdir().unwrap();
     let (account, store, mut rx) = setup(&tmp.path().join(".private/owner"));
     let mut events = account.events.onebot_events(OWNER);

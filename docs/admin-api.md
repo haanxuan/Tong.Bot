@@ -121,6 +121,7 @@ JSONL 每条含 `schemaVersion:1`、`timeMicros`（Unix 微秒）、`accountId`�
 
 - `diagnostics.onlineSeconds` 用单调时钟从当前连接首次验证上线起算，离线为 `null`；`reconnects` 是账号运行对象累计进入下一次自动连接尝试的次数，不含每次主动登录的首拨。`lastDisconnect` 仅记录已上线后非主动停止的最近一次掉线，`code` 为原因码，`at` 为记录时的 Unix 毫秒；失败的重拨不会覆盖它。
 - `receivedMessages` 沿用账号接收计数，排除已识别的重复推送，包含收到但索引失败的消息。`queueDepth / queuePeak` 为收件箱当前占用及累计峰值（含通知、撤回、资料补全、等待提交等，共用 64 个位置），不是网络缓冲区。`messageTimeouts` 统计消息发送者补全超时；`pressureTimeouts` 统计满载超时触发的整批降级次数，均不等于丢消息。
+- 普通消息入库仅对写事务开始前的 SQLite 忙锁额外重试一次。`messageStoreRetries` 统计调度重试次数，`messageStoreRecovered` 统计重试后提交并取得发布权的消息数（不含重复消息），不代表下游收到。`messageStoreFailed` 统计最终未确认成功的入库次数，其中 `messageStoreRetryExhausted` 是锁冲突且无剩余次数或时间，`messageStoreUnknown` 是提交或阻塞任务结果不明；后者不自动重试。单条调度预算 11 秒，断线排空共用 12 秒锁等待预算，到期后其余普通消息仍可无等待尝试一次。预算不强制中止已经启动的数据库工作。
 - `memberHits / memberMisses` 是群名单快照有无命中，不保证快照中一定有某成员；绕过缓存和合并到在途请求的读者不算新查找。`memberEvictions` 计 TTL 和容量淘汰，不含主动失效。`memberQueries` 计拿到并发槽后实际启动的群名单加载，分页算一次，重新加载另计。
 - `oneBotDelivery` 汇总该实例当前运行且可上报业务事件的适配器（含全局配置在本实例的分支和旧配置），字段同下。与 `diagnostics` 和连接列表不是单一原子快照。`messageDatabase` 见[数据库监控与维护](message-maintenance.md)。
 

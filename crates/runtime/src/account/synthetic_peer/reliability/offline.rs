@@ -42,6 +42,29 @@ impl Harness {
         db
     }
 
+    async fn wait_for_store_retry(&self) {
+        // 等真实的首次写锁超时，不能靠固定延时放锁而偶然通过。
+        timeout(Duration::from_secs(8), async {
+            loop {
+                assert!(
+                    self.notices.is_empty(),
+                    "写锁未释放，不应跳过普通消息发布掉线通知"
+                );
+                let status = self.account.status().await;
+                let metrics = self.account.diagnostics(&status);
+                if metrics["messageStoreRetries"] == 1 {
+                    assert_eq!(metrics["queueDepth"], 1);
+                    assert_eq!(status.received_messages, 0);
+                    assert_eq!(metrics["messageStoreFailed"], 0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     async fn draining(&self) -> Status {
         loop {
             let status = self.account.status().await;
@@ -160,6 +183,95 @@ async fn stop_during_drain(kick: bool, answer_members: bool) {
 #[tokio::test]
 async fn tcp_close_during_sqlite_write_then_stop() {
     stop_during_drain(false, true).await;
+}
+
+#[tokio::test]
+async fn tcp_close_after_ack_recovers_busy_write_before_reconnect() {
+    let _shared = inbox::TEST_DECODED_BUDGET.read().await;
+    timeout(Duration::from_secs(16), async {
+        let mut h = Harness::start().await;
+        let mut peer = h.online().await;
+        let db = h.block_message(&mut peer, true).await;
+        peer.shutdown().await.unwrap();
+        let during = h.draining().await;
+        h.wait_for_store_retry().await;
+        db.execute_batch("ROLLBACK").unwrap();
+        let event = h.notices.recv().await.unwrap();
+        assert_eq!(event["post_type"], "message");
+        let id = event["message_id"].as_i64().unwrap();
+        assert_eq!(
+            crate::messages::get(&h.account.root, id).unwrap()["message"],
+            event["message"]
+        );
+        let offline = h.notices.recv().await.unwrap();
+        assert_eq!(offline["notice_type"], "bot_offline");
+        assert_eq!(offline["code"], "CONNECTION_CLOSED");
+        assert_eq!(
+            h.account.status().await.last_disconnect,
+            during.last_disconnect
+        );
+        let mut next = h.online().await;
+        next.write_all(
+            &[
+                response(sso::PUSH, 101, message(), UIN),
+                response(KICK, 102, vec![], UIN),
+            ]
+            .concat(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.result.await.unwrap().unwrap_err().code, "ACCOUNT_KICKED");
+        assert_eq!(h.notices.try_recv().unwrap()["code"], "ACCOUNT_KICKED");
+        assert!(h.notices.is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let metrics = h.account.diagnostics(&h.account.status().await);
+        assert_eq!(metrics["receivedMessages"], 1);
+        assert_eq!(metrics["messageStoreRetries"], 1);
+        assert_eq!(metrics["messageStoreRecovered"], 1);
+        assert_eq!(metrics["messageStoreFailed"], 0);
+        assert_eq!(metrics["messageStoreRetryExhausted"], 0);
+        assert_eq!(metrics["messageStoreUnknown"], 0);
+        h.account.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn online_busy_retry_keeps_acks_live_and_stop_drains_duplicate_once() {
+    let _shared = inbox::TEST_DECODED_BUDGET.read().await;
+    timeout(Duration::from_secs(14), async {
+        let mut h = Harness::start().await;
+        let mut peer = h.online().await;
+        let db = h.block_message(&mut peer, true).await;
+        h.wait_for_store_retry().await;
+        peer.write_all(&response(sso::PUSH, 101, message(), UIN))
+            .await
+            .unwrap();
+        let (_, cmd) = timeout(Duration::from_secs(2), request(&mut peer))
+            .await
+            .unwrap();
+        assert_eq!(cmd, sso::ACK);
+        assert!(h.notices.is_empty());
+        let cancel = h.account.cancel.lock().await.clone();
+        let (stopped, ()) = tokio::join!(h.account.stop(), async {
+            cancel.cancelled().await;
+            db.execute_batch("ROLLBACK").unwrap();
+        });
+        stopped.unwrap();
+        let status = h.stopped().await;
+        assert_eq!(status.received_messages, 1);
+        assert_eq!(status.last_disconnect, None);
+        assert_eq!(h.account.diagnostics(&status)["messageStoreRecovered"], 1);
+        assert_eq!(h.notices.try_recv().unwrap()["post_type"], "message");
+        assert!(h.notices.is_empty());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

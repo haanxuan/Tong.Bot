@@ -29,21 +29,57 @@ fn db_error(_: rusqlite::Error) -> Error {
         code: "MESSAGE_INDEX_IO",
     }
 }
-fn initialize(conn: &Connection) -> Result<()> {
+
+// 只在收信内部区分可安全重试的锁冲突，公开接口仍返回原有错误码。
+#[derive(Debug)]
+pub(crate) enum ReceiveError {
+    Busy,
+    Failed(Error),
+    Unknown(Error),
+}
+type ReceiveResult<T> = std::result::Result<T, ReceiveError>;
+
+impl From<Error> for ReceiveError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ReceiveError {
+    // 仅用于尚未进入写事务的步骤。不能把事务内部、提交或任务异常当成锁重试。
+    fn before_write(error: rusqlite::Error) -> Self {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+            Self::Busy
+        } else {
+            Self::Failed(db_error(error))
+        }
+    }
+
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Busy => Error {
+                code: "MESSAGE_INDEX_IO",
+            },
+            Self::Failed(e) | Self::Unknown(e) => e,
+        }
+    }
+}
+
+fn initialize(conn: &Connection) -> ReceiveResult<()> {
     const VERSION: u32 = 5;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(db_error)?;
+        .map_err(ReceiveError::before_write)?;
     if version >= VERSION {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(db_error)?;
+        .map_err(ReceiveError::before_write)?;
     let version: u32 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
     if version >= VERSION {
-        return tx.commit().map_err(db_error);
+        return tx.commit().map_err(|e| ReceiveError::Failed(db_error(e)));
     }
     // Version 1's history backfill must only run for uninitialized databases.
     // Upgrading query indexes never rewrites messages or latest-message state.
@@ -93,7 +129,7 @@ fn initialize(conn: &Connection) -> Result<()> {
         .map_err(db_error)?;
     tx.pragma_update(None, "user_version", VERSION)
         .map_err(db_error)?;
-    tx.commit().map_err(db_error)
+    tx.commit().map_err(|e| ReceiveError::Failed(db_error(e)))
 }
 fn event_json(raw: String, id: i64) -> Result<Value> {
     let mut v: Value = serde_json::from_str(&raw).map_err(|_| Error {
@@ -327,13 +363,23 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
     Ok((event, Change::Inserted))
 }
 pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
-    let mut conn = open(root)?;
+    receive_with_timeout(root, owner, m, database::BUSY_TIMEOUT).map_err(ReceiveError::into_error)
+}
+
+pub(crate) fn receive_with_timeout(
+    root: &Path,
+    owner: &str,
+    m: &Message,
+    wait: std::time::Duration,
+) -> ReceiveResult<Option<Value>> {
+    let mut conn = database::open_with_timeout(root, wait)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(db_error)?;
+        .map_err(ReceiveError::before_write)?;
     let (mut event, change) = receive_on(&tx, owner, m)?;
     let publish = claim_live(&tx, &event, change)?;
-    tx.commit().map_err(db_error)?;
+    tx.commit()
+        .map_err(|e| ReceiveError::Unknown(db_error(e)))?;
     if event["user_id"] == event["self_id"] {
         event["post_type"] = "message_sent".into();
     }

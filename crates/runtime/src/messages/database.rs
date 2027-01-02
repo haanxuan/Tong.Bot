@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Pools = Mutex<HashMap<PathBuf, Weak<Pool>>>;
 static POOLS: OnceLock<Pools> = OnceLock::new();
 static IDLE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -79,6 +80,7 @@ pub fn reap_idle() {
 pub(super) struct Lease {
     connection: Option<Connection>,
     pool: Arc<Pool>,
+    restore_timeout: bool,
 }
 impl Deref for Lease {
     type Target = Connection;
@@ -97,6 +99,14 @@ impl Drop for Lease {
         if !connection.is_autocommit() || std::thread::panicking() {
             return;
         }
+        // 排空时缩短的等待时间不能泄漏给下一位借用者。恢复失败就关闭此连接。
+        if self.restore_timeout && connection.busy_timeout(BUSY_TIMEOUT).is_err() {
+            tracing::warn!(
+                operation = "sqlite-timeout-restore",
+                code = "MESSAGE_INDEX_IO"
+            );
+            return;
+        }
         let mut idle = self.pool.idle.lock().unwrap();
         if idle.is_none()
             && let Ok(slot) = IDLE_SLOTS.clone().try_acquire_owned()
@@ -110,15 +120,25 @@ impl Drop for Lease {
     }
 }
 pub(super) fn open(root: &Path) -> Result<Lease> {
+    open_with_timeout(root, BUSY_TIMEOUT).map_err(ReceiveError::into_error)
+}
+
+pub(super) fn open_with_timeout(root: &Path, wait: Duration) -> ReceiveResult<Lease> {
+    let wait = wait.min(BUSY_TIMEOUT);
     // Retain all path checks on checkout, even when the connection is reused.
     let directory = store::private_directory(root)?;
     let path = store::target(&directory, "messages.sqlite")?;
     let database = Database::new(root);
     let cached = database.pool.idle.lock().unwrap().take();
     let connection = match cached {
-        Some(entry) => entry.connection,
+        Some(entry) => {
+            if wait != BUSY_TIMEOUT {
+                entry.connection.busy_timeout(wait).map_err(db_error)?;
+            }
+            entry.connection
+        }
         None => {
-            let connection = Connection::open(path).map_err(db_error)?;
+            let connection = Connection::open(path).map_err(ReceiveError::before_write)?;
             // SQLite's default lookaside reserves memory for every connection.
             // A small arena still serves common statements; larger allocations
             // fall back to SQLite's normal allocator without changing SQL limits.
@@ -137,14 +157,13 @@ pub(super) fn open(root: &Path) -> Result<Lease> {
             if status != rusqlite::ffi::SQLITE_OK {
                 return Err(Error {
                     code: "MESSAGE_INDEX_IO",
-                });
+                }
+                .into());
             }
-            connection
-                .busy_timeout(std::time::Duration::from_secs(5))
-                .map_err(db_error)?;
+            connection.busy_timeout(wait).map_err(db_error)?;
             connection
                 .execute_batch("PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
-                .map_err(db_error)?;
+                .map_err(ReceiveError::before_write)?;
             super::initialize(&connection)?;
             connection
         }
@@ -152,6 +171,7 @@ pub(super) fn open(root: &Path) -> Result<Lease> {
     Ok(Lease {
         connection: Some(connection),
         pool: database.pool,
+        restore_timeout: wait != BUSY_TIMEOUT,
     })
 }
 
@@ -186,6 +206,49 @@ pub async fn run<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_open_busy_is_retryable_and_short_wait_does_not_leak() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = store::private_directory(&tmp.path().join(".private")).unwrap();
+        let _pool = Database::new(&root);
+        let db = Connection::open(root.join("messages.sqlite")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            open_with_timeout(&root, Duration::ZERO),
+            Err(ReceiveError::Busy)
+        ));
+        db.execute_batch("ROLLBACK").unwrap();
+        for wait in [Duration::ZERO, Duration::from_millis(37)] {
+            let lease = open_with_timeout(&root, wait).unwrap();
+            assert_eq!(
+                lease
+                    .pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))
+                    .unwrap(),
+                wait.as_millis() as u64
+            );
+            drop(lease);
+            let normal = open(&root).unwrap();
+            assert_eq!(
+                normal
+                    .pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))
+                    .unwrap(),
+                5000
+            );
+        }
+        for code in [
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_READONLY,
+        ] {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            assert!(matches!(
+                ReceiveError::before_write(error),
+                ReceiveError::Failed(_)
+            ));
+        }
+    }
 
     #[test]
     fn private_anchors_seek_both_sequence_keys_without_scanning_history() {

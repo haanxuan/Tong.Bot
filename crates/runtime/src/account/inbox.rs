@@ -11,22 +11,29 @@ use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::VecDeque;
 use tokio::sync::OwnedSemaphorePermit;
 
+// 只有测试会主动申请整份展开额度；它不能与持续持有额度的写锁用例同时运行。
+#[cfg(test)]
+pub(super) static TEST_DECODED_BUDGET: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 const CAPACITY: usize = 64;
+const STORE_BACKOFF: Duration = Duration::from_millis(150);
+const STORE_BUDGET: Duration = Duration::from_secs(11);
+const DRAIN_STORE_BUDGET: Duration = Duration::from_secs(12);
 type Admitted = (Message, OwnedSemaphorePermit);
 type Outcome = Result<Option<serde_json::Value>>;
 enum Stored {
-    Message(Arc<Message>, Outcome, Arc<OwnedSemaphorePermit>),
+    Message(Arc<Admitted>, Outcome),
     Membership(Result<group_join::Prepared>),
     Joined(group_join::Events),
     Events(Vec<Outcome>, serde_json::Value),
 }
 
-struct Commit {
+struct Commit<'a> {
     count: usize,
-    task: BoxFuture<'static, Stored>,
+    task: BoxFuture<'a, Stored>,
 }
-impl Commit {
-    fn one(task: impl Future<Output = Stored> + Send + 'static) -> Self {
+impl<'a> Commit<'a> {
+    fn one(task: impl Future<Output = Stored> + Send + 'a) -> Self {
         Self {
             count: 1,
             task: Box::pin(task),
@@ -59,6 +66,7 @@ pub(super) struct Inbox<'a> {
     owner: &'a str,
     generation: u64,
     draining: CancellationToken,
+    drain_deadline: Option<Instant>,
     lookups: CancellationToken,
     lookup_deadline: Option<Instant>,
     buffer: Option<Buffer>,
@@ -67,7 +75,7 @@ pub(super) struct Inbox<'a> {
     queue: VecDeque<(Chat, Job)>,
     packing: Option<BoxFuture<'static, Result<(Buffer, Pending)>>>,
     incoming: FuturesUnordered<Lookup<'a>>,
-    storing: Option<Commit>,
+    storing: Option<Commit<'a>>,
 }
 
 impl Drop for Inbox<'_> {
@@ -89,6 +97,7 @@ impl<'a> Inbox<'a> {
             owner,
             generation,
             draining: CancellationToken::new(),
+            drain_deadline: None,
             lookups: CancellationToken::new(),
             lookup_deadline: None,
             buffer: Some(Buffer::default()),
@@ -160,8 +169,12 @@ impl<'a> Inbox<'a> {
     }
 
     fn current(&self) -> bool {
-        self.account.status.lock().unwrap().generation == self.generation
-            && self.account.expected_uin.read().unwrap().as_deref() == Some(self.owner)
+        Self::owns(self.account, self.owner, self.generation)
+    }
+
+    fn owns(account: &Account, owner: &str, generation: u64) -> bool {
+        account.status.lock().unwrap().generation == generation
+            && account.expected_uin.read().unwrap().as_deref() == Some(owner)
     }
 
     fn failed(&self, error: Error) {
@@ -360,7 +373,7 @@ impl<'a> Inbox<'a> {
                 if !self.current() {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
                 } else if !seen.contains(&message.event_id, Instant::now()) {
-                    self.storing = Some(Commit::one(commit(self.store.clone(), self.owner.to_owned(), message, permit)));
+                    self.storing = Some(self.commit((message, permit)));
                 }
             }
             stored = async { self.storing.as_mut().unwrap().task.as_mut().await }, if self.storing.is_some() => {
@@ -369,8 +382,8 @@ impl<'a> Inbox<'a> {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
                 } else {
                     match stored {
-                        Stored::Message(message, result, _permit) => {
-                            self.account.publish_received(self.owner, self.generation, &message, result, seen).await;
+                        Stored::Message(admitted, result) => {
+                            self.account.publish_received(self.owner, self.generation, &admitted.0, result, seen).await;
                         }
                         Stored::Membership(prepared) => {
                             let event = prepared.and_then(|prepared| {
@@ -409,6 +422,9 @@ impl<'a> Inbox<'a> {
         pending: Vec<crate::transport::Push>,
         seen: &mut RecentIds,
     ) -> Result<()> {
+        // 已在写入的消息有更短的单条预算；后续所有普通消息共用本次排空期限。
+        self.drain_deadline
+            .get_or_insert_with(|| Instant::now() + DRAIN_STORE_BUDGET);
         self.draining.cancel();
         self.lookups.cancel();
         // 已断线，不能再等旧连接的 UID 补查，也不能把它转移到新连接。
@@ -451,26 +467,54 @@ impl<'a> Inbox<'a> {
         }
         terminal
     }
-}
 
-async fn commit(
-    store: Store,
-    owner: String,
-    message: Message,
-    permit: OwnedSemaphorePermit,
-) -> Stored {
-    let permit = Arc::new(permit);
-    let held_permit = permit.clone();
-    let message = Arc::new(message);
-    let copy = message.clone();
-    let stored = crate::messages::run(store.root.clone(), move |root| {
-        // 强制中止也不能提前归还目录锁和内存预算；阻塞任务不持有发布能力。
-        let _held_store = store;
-        let _held_permit = held_permit;
-        crate::messages::receive(root, &owner, &copy)
-    })
-    .await;
-    Stored::Message(message, stored, permit)
+    fn commit(&self, admitted: Admitted) -> Commit<'a> {
+        use messages::ReceiveError;
+        let (account, store, owner, generation) =
+            (self.account, self.store, self.owner, self.generation);
+        let mut deadline = Instant::now() + STORE_BUDGET;
+        if let Some(drain) = self.drain_deadline {
+            deadline = deadline.min(drain);
+        }
+        Commit::one(async move {
+            // 重试留在同一提交位置，不重新补查发送者，也不让后续消息、通知或撤回越过。
+            let admitted = Arc::new(admitted);
+            let attempt = |retry: bool| {
+                let held = admitted.clone();
+                let store = store.clone();
+                let owner = owner.to_owned();
+                messages::run(store.root.clone(), move |root| {
+                    // 强制中止后阻塞任务仍持有目录锁和内存许可，但没有发布能力。
+                    let _held_store = store;
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    // 等数据库名额也会消耗预算。到期后只允许首次无等待尝试。
+                    if retry && wait.is_zero() {
+                        return Ok(Err(ReceiveError::Busy));
+                    }
+                    Ok(messages::receive_with_timeout(root, &owner, &held.0, wait))
+                })
+            };
+            let mut result = attempt(false)
+                .await
+                .unwrap_or_else(|e| Err(ReceiveError::Unknown(e)));
+            let mut retried = false;
+            if matches!(result, Err(ReceiveError::Busy))
+                && Instant::now() + STORE_BACKOFF < deadline
+            {
+                // 首次阻塞工作已经结束，退避期间不占用全局数据库名额。
+                tokio::time::sleep(STORE_BACKOFF).await;
+                if Instant::now() < deadline && Self::owns(account, owner, generation) {
+                    account.diagnostics.store_retry();
+                    retried = true;
+                    result = attempt(true)
+                        .await
+                        .unwrap_or_else(|e| Err(ReceiveError::Unknown(e)));
+                }
+            }
+            account.diagnostics.store_result(&result, retried);
+            Stored::Message(admitted, result.map_err(ReceiveError::into_error))
+        })
+    }
 }
 
 #[cfg(test)]
