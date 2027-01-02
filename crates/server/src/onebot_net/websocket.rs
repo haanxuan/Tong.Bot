@@ -72,7 +72,8 @@ async fn read_actions<M: Frame, E>(
                     rejection = Some(error);
                     continue;
                 }
-                let mut frames = onebot::frames(ep.app.clone(), ep.record.clone(), request);
+                let budget = action_budget(&request);
+                let mut frames = onebot::frames_with_budget(ep.app.clone(), ep.record.clone(), request, budget);
                 let tx = replies.clone();
                 actions.push(async move {
                     while let Some(reply) = frames.next().await {
@@ -138,5 +139,47 @@ async fn write_frames<M: Frame>(
                 return "ONEBOT_WS_WRITE_TIMEOUT";
             }
         }
+    }
+}
+
+// 云崽 60 秒未收到响应会断开整条连接。常用查询预留回包时间，
+// 不用套接字写超时代替动作预算，也不截断上传、发送或 HTTP 客户端的长查询。
+fn action_budget(request: &Value) -> Duration {
+    let seconds = match request["action"].as_str().unwrap_or_default() {
+        "get_group_msg_history"
+        | "get_friend_msg_history"
+        | "get_msg"
+        | "get_forward_msg"
+        | "get_friend_list"
+        | "get_group_list"
+        | "get_group_info"
+        | "get_group_member_info"
+        | "get_group_member_list"
+        | "get_stranger_info"
+        | "get_group_todo_list" => 55,
+        _ => onebot::ACTION_TIMEOUT_SECONDS,
+    };
+    Duration::from_secs(seconds)
+}
+
+#[test]
+fn ws_read_budget_leaves_room_for_echo_without_shortening_writes() {
+    for name in [
+        "get_friend_msg_history",
+        "get_group_msg_history",
+        "get_group_member_info",
+    ] {
+        assert_eq!(action_budget(&json!({"action":name})).as_secs(), 55);
+    }
+    for name in [
+        "send_msg",
+        "upload_group_file",
+        "send_private_forward_msg",
+        "download_file",
+    ] {
+        assert_eq!(
+            action_budget(&json!({"action":name})).as_secs(),
+            onebot::ACTION_TIMEOUT_SECONDS
+        );
     }
 }

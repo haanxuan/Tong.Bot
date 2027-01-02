@@ -204,16 +204,11 @@ async fn send_prepared(
             error["delivery"] = receipt.delivery.into();
             return Err(error);
         }
+        progress::checkpoint(json!({"delivery":"server-accepted","read_stage":"sender"}));
         let sender = local_sender(&account, r.uin.parse::<u32>().map_err(|_| bad())?).await;
         let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"sender":sender,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":[part],"raw_message":raw_output(std::slice::from_ref(part)),"font":0});
-        let saved = messages::insert(&root, &request_id, event, peer.into())
-            .map_err(|e| {
-                let mut error = from_error(e);
-                error["delivery"] = "server-accepted".into();
-                error
-            })?
-            .ok_or_else(accepted_index_conflict)?;
-        return Ok(json!({"message_id":saved["message_id"],"delivery":"server-accepted"}));
+        let id = save_sent(app, r, &request_id, event, peer.into())?;
+        return Ok(json!({"message_id":id,"delivery":"server-accepted"}));
     };
     let publish = wire::publish_file(group, file_id, resource.file.as_ref().unwrap().bus)
         .map_err(from_error)?;
@@ -500,6 +495,9 @@ async fn run(
     let root = manager.root_for(r);
     let account = manager.account(Some(r.id)).await.map_err(from_error)?;
     let generation = account.status().await.generation;
+    if !prepare_only {
+        progress::checkpoint(json!({"delivery":"not-sent","read_stage":"file_prepare"}));
+    }
     let mut staged = if let Some(staged) = staged {
         staged
     } else {
@@ -621,6 +619,8 @@ async fn run(
                 )),
             ));
         }
+        progress::confirmed_upload(json!({"file_id":negotiation.id,"uploaded":true}));
+        progress::checkpoint(json!({"read_stage":"file_publish"}));
         let publish = wire::publish(g, &negotiation).map_err(from_error)?;
         let random = scalar(
             &nested(
@@ -656,6 +656,8 @@ async fn run(
                 Some(core::message::OutgoingSegment::PrivateFile(extra)),
             ));
         }
+        progress::confirmed_upload(json!({"file_id":negotiation.id,"uploaded":true}));
+        progress::checkpoint(json!({"read_stage":"file_send"}));
         let request_id = Uuid::new_v4().to_string();
         let receipt = account
             .send_segments(
@@ -674,22 +676,17 @@ async fn run(
             return Err(e);
         }
         let parts = json!([{"type":"file","data":{"file":negotiation.id,"name":staged.info.name,"file_size":staged.info.size}}]);
+        progress::checkpoint(json!({"delivery":"server-accepted","read_stage":"sender"}));
         let sender = local_sender(&account, r.uin.parse::<u32>().map_err(|_| bad())?).await;
         let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"sender":sender,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":parts,"raw_message":format!("[CQ:file,file={}]",negotiation.id),"font":0});
-        let saved = messages::insert(&root, &request_id, event, peer.into())
-            .map_err(|e| {
-                let mut e = from_error(e);
-                e["delivery"] = "server-accepted".into();
-                e
-            })?
-            .ok_or_else(accepted_index_conflict)?;
+        let id = save_sent(app, r, &request_id, event, peer.into())?;
         Ok((
-            json!({"file_id":negotiation.id,"message_id":saved["message_id"],"uploaded":true,"published":true}),
+            json!({"file_id":negotiation.id,"message_id":id,"uploaded":true,"published":true}),
             None,
         ))
     }
 }
-fn accepted_index_conflict() -> Value {
+pub(super) fn accepted_index_conflict() -> Value {
     let mut error = failed(100, "MESSAGE_INDEX_CONFLICT");
     error["delivery"] = "server-accepted".into();
     error

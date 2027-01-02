@@ -79,7 +79,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             4,
             [
                 uint(1, g.into()),
-                uint(3, 102),
+                uint(3, group_admin::word(p, "busid", Some(102))?),
                 bytes(5, nonempty(p, "file_id", None)?),
             ]
             .concat(),

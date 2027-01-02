@@ -138,7 +138,7 @@ fn group_sub_app_id_survives_get_msg_and_history_replay() {
 }
 
 #[test]
-fn late_push_enriches_history_without_a_second_event() {
+fn late_push_enriches_history_and_is_the_first_and_only_live_event() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private");
     let event = messages::history_message(&root, OWNER, &group_message(5, "card")).unwrap();
@@ -146,6 +146,13 @@ fn late_push_enriches_history_without_a_second_event() {
     let id = event["message_id"].as_i64().unwrap();
     let fixed = [vec![0x25], 537403723u32.to_le_bytes().to_vec()].concat();
     let msg = group_with_app(5, "card", fixed);
+    let pushed = messages::receive(&root, OWNER, &msg).unwrap().unwrap();
+    assert_eq!(pushed["message_id"], id);
+    assert_eq!(pushed["sub_appid"], 537403723);
+    assert_eq!(
+        messages::history_message(&root, OWNER, &msg).unwrap()["message_id"],
+        id
+    );
     assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
     assert_eq!(messages::get(&root, id).unwrap()["sub_appid"], 537403723);
 }
@@ -186,4 +193,139 @@ fn group_role_and_permission_flags_stay_consistent_in_live_and_stored_events() {
         let stored = messages::get(&root, event["message_id"].as_i64().unwrap()).unwrap();
         assert_eq!(stored["sender"], event["sender"]);
     }
+}
+
+#[test]
+fn concurrent_history_and_pushes_share_a_single_live_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let _owner = messages::Database::new(&root);
+    let gate = std::sync::Barrier::new(4);
+    let run = |live| {
+        let msg = group_message(9, "群名片");
+        gate.wait();
+        if live {
+            messages::receive(&root, OWNER, &msg).unwrap()
+        } else {
+            Some(messages::history_message(&root, OWNER, &msg).unwrap())
+        }
+    };
+    std::thread::scope(|scope| {
+        let jobs = [true, false, true, false].map(|live| scope.spawn(move || run(live)));
+        let [a, b, c, d] = jobs.map(|job| job.join().unwrap());
+        assert_ne!(a.is_some(), c.is_some());
+        let id = a.or(c).unwrap()["message_id"].clone();
+        assert_eq!(b.unwrap()["message_id"], id);
+        assert_eq!(d.unwrap()["message_id"], id);
+    });
+    assert_eq!(
+        messages::history(&root, "group", 123456, 0, 20, true).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn sent_receipt_history_and_device_push_publish_only_once_in_any_order() {
+    for order in ["shp", "sph", "hsp", "hps", "psh", "phs"] {
+        for private in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join(".private");
+            let peer = if private { SENDER as i64 } else { 123456 };
+            let mut msg = if private {
+                private_message(22)
+            } else {
+                group_message(22, "本人")
+            };
+            msg.sender_uin = Some(OWNER.into());
+            msg.recipient_uin = Some(peer.to_string());
+            msg.nt_sequence = private.then_some(333);
+            let sent = json!({"post_type":"message_sent","message_type":msg.kind,"self_id":999,"user_id":999,
+                "message_seq":22,"client_sequence":if private {22} else {44},"nt_sequence":msg.nt_sequence,
+                "message_random":22,"time":100,"message":[]});
+            let mut events = Vec::new();
+            for source in order.chars() {
+                match source {
+                    'h' => assert_eq!(
+                        messages::history_message(&root, OWNER, &msg).unwrap()["message_id"],
+                        1
+                    ),
+                    'p' => events.extend(messages::receive(&root, OWNER, &msg).unwrap()),
+                    _ => {
+                        let (row, publish) =
+                            messages::record_sent(&root, "sent", sent.clone(), peer)
+                                .unwrap()
+                                .unwrap();
+                        assert_eq!(row["message_id"], 1);
+                        if publish {
+                            events.push(row);
+                        }
+                    }
+                }
+            }
+            assert_eq!(events.len(), 1, "{order}");
+            assert_eq!(events[0]["post_type"], "message_sent");
+            assert_eq!(events[0]["message_id"], 1);
+            assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+            let saved = messages::get(&root, 1).unwrap();
+            assert_eq!(saved["client_sequence"], sent["client_sequence"]);
+            assert_eq!(saved["nt_sequence"], sent["nt_sequence"]);
+        }
+    }
+}
+
+#[test]
+fn private_push_without_nt_keeps_receipt_and_does_not_compare_unrelated_sequences() {
+    for push_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private");
+        let mut msg = private_message(22);
+        msg.sender_uin = Some(OWNER.into());
+        msg.recipient_uin = Some(SENDER.to_string());
+        let sent = json!({"post_type":"message_sent","message_type":"private","self_id":999,"user_id":999,
+            "message_seq":22,"client_sequence":22,"nt_sequence":333,"message_random":22,"time":100,"message":[]});
+        if push_first {
+            let event = messages::receive(&root, OWNER, &msg).unwrap().unwrap();
+            assert_eq!(event["post_type"], "message_sent");
+            assert_eq!(event["target_id"], SENDER);
+        }
+        let (saved, publish) = messages::record_sent(&root, "sent", sent, SENDER as i64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["message_id"], 1);
+        assert_eq!(publish, !push_first);
+        assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+        assert_eq!(messages::get(&root, 1).unwrap()["nt_sequence"], 333);
+        msg.sequence = "333".into();
+        msg.client_sequence = 333;
+        assert_eq!(
+            messages::receive(&root, OWNER, &msg).unwrap().unwrap()["message_id"],
+            2
+        );
+    }
+}
+
+#[test]
+fn version_three_rows_are_not_replayed_and_new_history_survives_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let owner = messages::Database::new(&root);
+    let old = group_message(20, "旧消息");
+    messages::receive(&root, OWNER, &old).unwrap().unwrap();
+    owner.close_idle();
+    rusqlite::Connection::open(root.join("messages.sqlite")).unwrap().execute_batch(
+        "DROP TRIGGER history_only_delete; DROP TABLE history_only; DROP INDEX messages_private_sequence; DROP INDEX messages_private_nt; PRAGMA user_version=3;"
+    ).unwrap();
+    assert!(messages::receive(&root, OWNER, &old).unwrap().is_none());
+    let new = group_message(21, "新消息");
+    let history = messages::history_message(&root, OWNER, &new).unwrap();
+    owner.close_idle();
+    assert_eq!(
+        messages::receive(&root, OWNER, &new).unwrap().unwrap()["message_id"],
+        history["message_id"]
+    );
+    owner.close_idle();
+    assert!(messages::receive(&root, OWNER, &new).unwrap().is_none());
 }

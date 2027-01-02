@@ -28,7 +28,7 @@ fn db_error(_: rusqlite::Error) -> Error {
     }
 }
 fn initialize(conn: &Connection) -> Result<()> {
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
@@ -71,8 +71,22 @@ fn initialize(conn: &Connection) -> Result<()> {
         tx.execute_batch(include_str!("messages/queries.sql"))
             .map_err(db_error)?;
     }
-    tx.execute_batch(include_str!("messages/lookups.sql"))
-        .map_err(db_error)?;
+    if version < 3 {
+        tx.execute_batch(include_str!("messages/lookups.sql"))
+            .map_err(db_error)?;
+    }
+    // 旧记录没有可靠的发布来源，沿用原来的去重语义，不在升级或重连时重放。
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS history_only(id INTEGER PRIMARY KEY);
+         CREATE TRIGGER IF NOT EXISTS history_only_delete AFTER DELETE ON messages BEGIN
+             DELETE FROM history_only WHERE id=OLD.id;
+         END;
+         CREATE INDEX IF NOT EXISTS messages_private_sequence ON messages(
+             peer,json_extract(event,'$.message_seq')) WHERE kind='private';
+         CREATE INDEX IF NOT EXISTS messages_private_nt ON messages(
+             peer,json_extract(event,'$.nt_sequence')) WHERE kind='private';",
+    )
+    .map_err(db_error)?;
     tx.pragma_update(None, "user_version", VERSION)
         .map_err(db_error)?;
     tx.commit().map_err(db_error)
@@ -98,11 +112,52 @@ pub fn insert(root: &Path, key: &str, event: Value, peer: i64) -> Result<Option<
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    let result = insert_on(&tx, key, event, peer)?;
+    let (event, change) = insert_on(&tx, key, event, peer)?;
     tx.commit().map_err(db_error)?;
-    Ok(result)
+    Ok((change != Change::Existing).then_some(event))
 }
-fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<Option<Value>> {
+
+#[derive(PartialEq, Eq)]
+enum Change {
+    Inserted,
+    Alias,
+    Existing,
+}
+
+// 与入库共用一个立即事务。历史只标记新行；别名不能重新取得发布权。
+fn claim_live(tx: &Connection, event: &Value, change: Change) -> Result<bool> {
+    Ok(change == Change::Inserted
+        || tx
+            .execute(
+                "DELETE FROM history_only WHERE id=?1",
+                [event["message_id"].as_i64()],
+            )
+            .map_err(db_error)?
+            == 1)
+}
+
+/// 本地已确认发送仍需返回稳定 ID，即使 QQ 回推已经发布过该消息。
+pub fn record_sent(
+    root: &Path,
+    key: &str,
+    event: Value,
+    peer: i64,
+) -> Result<Option<(Value, bool)>> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let (mut event, change) = insert_on(&tx, key, event, peer)?;
+    if change == Change::Existing {
+        return Ok(None);
+    }
+    let publish = claim_live(&tx, &event, change)?;
+    tx.commit().map_err(db_error)?;
+    event["post_type"] = "message_sent".into();
+    Ok(Some((event, publish)))
+}
+
+fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<(Value, Change)> {
     let existing: Option<(i64, String)> = tx
         .prepare_cached(
             "SELECT m.id,m.event FROM messages m WHERE m.identity=?1
@@ -117,50 +172,87 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             code: "MESSAGE_INDEX_INVALID",
         })?;
         crate::core::check(
-            ["message_random", "qq_message_uid"].iter().all(|key| {
-                old[*key].is_null() || event[*key].is_null() || old[*key] == event[*key]
-            }),
+            ["message_random", "qq_message_uid", "nt_sequence"]
+                .iter()
+                .all(|key| {
+                    old[*key].is_null() || event[*key].is_null() || old[*key] == event[*key]
+                }),
             "MESSAGE_IDENTITY_CONFLICT",
         )?;
         same_temporary_route(&old, &event)?;
-        // A history fetch can arrive before the live push, or replace its
-        // body with more segments. Keep the richer body and the known ID.
+        // 历史与实时消息可以互补正文和身份字段，不能用缺失字段覆盖已知值。
         let richer_body = event["message"]
             .as_array()
             .is_some_and(|p| p.len() > old["message"].as_array().map_or(0, Vec::len));
-        let prior_app = old["sub_appid"].as_u64();
-        let app = prior_app.or_else(|| event["sub_appid"].as_u64());
-        if richer_body || app != prior_app {
-            if !richer_body {
-                event = old;
+        let mut merged = if richer_body {
+            event.take()
+        } else {
+            old.clone()
+        };
+        for key in [
+            "sub_appid",
+            "nt_sequence",
+            "qq_message_uid",
+            "client_sequence",
+        ] {
+            if !old[key].is_null() {
+                merged[key] = old[key].clone();
+            } else if !event[key].is_null() {
+                merged[key] = event[key].clone();
             }
-            if let Some(app) = app {
-                event["sub_appid"] = app.into();
-            }
+        }
+        if merged != old {
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
-                params![event.to_string(), id],
+                params![merged.to_string(), id],
             )
             .map_err(db_error)?;
         }
-        return Ok(None);
+        merged["message_id"] = id.into();
+        return Ok((merged, Change::Existing));
     }
+    let private = event["message_type"] == "private";
+    let sequence = event[if private {
+        "nt_sequence"
+    } else {
+        "message_seq"
+    }]
+    .as_i64()
+    .filter(|n| *n > 0);
+    let client = event["client_sequence"].as_i64().filter(|n| *n > 0);
     if event["user_id"] == event["self_id"]
-        && event["message_seq"].as_u64().is_some_and(|n| n > 0)
+        && (sequence.is_some() || (private && client.is_some()))
         && event["message_random"].as_u64().is_some_and(|n| n > 0)
     {
-        let prior:Option<(i64,String)>=tx.query_row("SELECT id,event FROM messages WHERE kind=?1 AND peer=?2 AND timestamp=?3 AND json_extract(event,'$.user_id')=?4 AND json_extract(event,'$.message_seq')=?5 AND json_extract(event,'$.message_random')=?6 ORDER BY id LIMIT 1",
-            params![event["message_type"].as_str(),peer,event["time"].as_i64(),event["user_id"].as_i64(),event["message_seq"].as_i64(),event["message_random"].as_i64()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+        // 私聊回推可能缺少 NT 序号；仅在一侧缺失时才比较双方的客户端序号。
+        let prior: Option<(i64,String)> = tx.query_row(
+            "SELECT id,event FROM messages WHERE kind=?1 AND peer=?2 AND timestamp=?3
+             AND json_extract(event,'$.user_id')=?4
+             AND json_extract(event,'$.message_random')=?6
+             AND CASE WHEN kind='group' THEN json_extract(event,'$.message_seq')=?5
+                      WHEN ?5 IS NOT NULL AND json_extract(event,'$.nt_sequence')>0 THEN json_extract(event,'$.nt_sequence')=?5
+                      ELSE json_extract(event,'$.client_sequence')=?7 END ORDER BY id LIMIT 1",
+            params![event["message_type"].as_str(),peer,event["time"].as_i64(),event["user_id"].as_i64(),sequence,event["message_random"].as_i64(),client],
+            |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
         if let Some((id, raw)) = prior {
             let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
                 code: "MESSAGE_INDEX_INVALID",
             })?;
             same_temporary_route(&old, &event)?;
+            crate::core::check(
+                old["qq_message_uid"].is_null()
+                    || event["qq_message_uid"].is_null()
+                    || old["qq_message_uid"] == event["qq_message_uid"],
+                "MESSAGE_IDENTITY_CONFLICT",
+            )?;
             if let Some(id) = old.get("sub_appid") {
                 event["sub_appid"] = id.clone();
             }
             if old["post_type"] == "message_sent" && event["post_type"] == "message" {
                 event["client_sequence"] = old["client_sequence"].clone();
+                if private && event["nt_sequence"].as_u64().unwrap_or(0) == 0 {
+                    event["nt_sequence"] = old["nt_sequence"].clone();
+                }
                 if old["message"].as_array().map_or(0, Vec::len)
                     > event["message"].as_array().map_or(0, Vec::len)
                 {
@@ -171,6 +263,9 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                 let client = event["client_sequence"].clone();
                 event = old;
                 event["client_sequence"] = client;
+                if private && event["nt_sequence"].as_u64().unwrap_or(0) == 0 {
+                    event["nt_sequence"] = sequence.into();
+                }
             }
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
@@ -183,7 +278,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             )
             .map_err(db_error)?;
             event["message_id"] = id.into();
-            return Ok(Some(event));
+            return Ok((event, Change::Alias));
         }
     }
     let count = tx
@@ -200,22 +295,24 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             event.to_string()
         ])
         .map_err(db_error)?;
-    if count == 0 {
-        return Ok(None);
-    }
+    crate::core::check(count == 1, "MESSAGE_INDEX_CONFLICT")?;
     event["message_id"] = tx.last_insert_rowid().into();
-    Ok(Some(event))
+    Ok((event, Change::Inserted))
 }
 pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
     let mut conn = open(root)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    let result = receive_on(&tx, owner, m)?;
+    let (mut event, change) = receive_on(&tx, owner, m)?;
+    let publish = claim_live(&tx, &event, change)?;
     tx.commit().map_err(db_error)?;
-    Ok(result)
+    if event["user_id"] == event["self_id"] {
+        event["post_type"] = "message_sent".into();
+    }
+    Ok(publish.then_some(event))
 }
-fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Value>> {
+fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<(Value, Change)> {
     let owner_uin = owner.parse::<u32>().map_err(|_| Error {
         code: "ONEBOT_ID_UNRESOLVED",
     })?;
@@ -795,6 +892,38 @@ pub fn by_group_sequence(root: &Path, group: u32, sequence: u32) -> Result<Optio
         .map(|(id, raw)| event_json(raw, id).map(data))
         .transpose()
 }
+/// 私聊的客户端序号不是 NT 漫游序号。仅接受当前账号与会话内唯一且完整的映射。
+pub fn private_history_anchor(
+    root: &Path,
+    peer: u32,
+    sequence: u32,
+    nt: bool,
+) -> Result<(i64, u32)> {
+    let conn = open(root)?;
+    let column = if nt { "nt_sequence" } else { "message_seq" };
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT id,json_extract(event,'$.nt_sequence') FROM messages
+         WHERE kind='private' AND peer=?1 AND json_extract(event,'$.{column}')=?2 LIMIT 2"
+        ))
+        .map_err(db_error)?;
+    let mut rows = stmt.query(params![peer, sequence]).map_err(db_error)?;
+    let row = rows.next().map_err(db_error)?.ok_or(Error {
+        code: "HISTORY_SEQUENCE_NOT_FOUND",
+    })?;
+    let id = row.get(0).map_err(db_error)?;
+    let mapped = row.get::<_, Option<u32>>(1).ok().flatten();
+    crate::core::check(
+        rows.next().map_err(db_error)?.is_none(),
+        "HISTORY_SEQUENCE_AMBIGUOUS",
+    )?;
+    Ok((
+        id,
+        mapped.filter(|v| *v > 0).ok_or(Error {
+            code: "HISTORY_NT_SEQUENCE_MISSING",
+        })?,
+    ))
+}
 pub fn history_message(root: &Path, owner: &str, message: &Message) -> Result<Value> {
     let mut conn = open(root)?;
     let tx = conn
@@ -805,49 +934,14 @@ pub fn history_message(root: &Path, owner: &str, message: &Message) -> Result<Va
     Ok(result)
 }
 fn history_message_on(conn: &Connection, owner: &str, message: &Message) -> Result<Value> {
-    if let Some(event) = receive_on(conn, owner, message)? {
-        return Ok(data(event));
-    }
-    let user = message.sender_uin.as_deref().ok_or(Error {
-        code: "ONEBOT_ID_UNRESOLVED",
-    })?;
-    let peer = message
-        .group_uin
-        .as_deref()
-        .or_else(|| {
-            if user == owner {
-                message.recipient_uin.as_deref()
-            } else {
-                Some(user)
-            }
-        })
-        .ok_or(Error {
-            code: "ONEBOT_ID_UNRESOLVED",
-        })?;
-    let key = format!(
-        "{}:{peer}:{user}:{}:{}:{}",
-        message.kind, message.message_id, message.sequence, message.time_seconds
-    );
-    let (id, raw) = conn
-        .query_row(
-            "SELECT id,event FROM messages WHERE identity=?1 OR id=(SELECT id FROM message_aliases WHERE identity=?1) ORDER BY id LIMIT 1",
-            [key],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    let (event, change) = receive_on(conn, owner, message)?;
+    if change == Change::Inserted {
+        conn.execute(
+            "INSERT INTO history_only(id) VALUES(?1)",
+            [event["message_id"].as_i64()],
         )
         .map_err(db_error)?;
-    let event = event_json(raw, id)?;
-    crate::core::check(
-        event["nt_sequence"]
-            .as_u64()
-            .is_none_or(|n| message.nt_sequence.is_none_or(|m| u64::from(m) == n))
-            && event["message_random"]
-                .as_u64()
-                .is_none_or(|n| n == u64::from(message.random))
-            && event["qq_message_uid"]
-                .as_str()
-                .is_none_or(|uid| message.message_uid.as_deref().is_none_or(|m| uid == m)),
-        "MESSAGE_IDENTITY_CONFLICT",
-    )?;
+    }
     Ok(data(event))
 }
 /// Web digest rows carry an authoritative group sequence, sender, timestamp and

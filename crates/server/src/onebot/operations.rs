@@ -430,6 +430,7 @@ pub(super) async fn execute(
             )
             .await?;
             if approve && !remark.is_empty() {
+                progress::append("completed_operations", json!("set_friend_add_request"));
                 friend_remark(app, record, &target, None, remark)
                     .await
                     .map_err(|mut error| {
@@ -597,6 +598,10 @@ pub(super) async fn execute(
             )
         }
         "set_group_card" | "set_group_special_title" => {
+            // 现有写协议只确认了永久值，不能从资料读取的到期时间推断写入单位。
+            if name == "set_group_special_title" && number(p, "duration", Some(-1))? != -1 {
+                return Err(failed(100, "GROUP_TITLE_DURATION_UNSUPPORTED"));
+            }
             let group = group()?;
             let user = user()?;
             let text = string(

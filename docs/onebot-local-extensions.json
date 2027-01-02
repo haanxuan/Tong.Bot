@@ -192,9 +192,41 @@
     },
     "summary": "调用旧版分词服务并校验业务结果与账号/请求标识。"
   },
+  "set_group_special_title": {
+    "origin": "Tong.Bot OneBot V11",
+    "summary": "设置或清除永久群头衔；未经确认的有效期请求不下发",
+    "params": [
+      {"name":"duration","type":"int","required":false,"default":-1,"description":"仅支持省略或 -1（永久）；其他整数返回 GROUP_TITLE_DURATION_UNSUPPORTED。","schema":{"enum":[-1,"-1"]}}
+    ]
+  },
+  "set_friend_add_request": {
+    "origin": "Tong.Bot OneBot V11",
+    "params": [
+      {"name":"remark","type":"string","required":false,"default":"","description":"同意后才设置非空备注；若第二步失败，completed_operations 包含已完成的好友审批。","schema":{"type":"string"}}
+    ]
+  },
+  "delete_group_file": {
+    "origin": "Tong.Bot 群文件",
+    "params": [
+      {"name":"busid","type":"uint","required":false,"default":102,"description":"使用文件列表中的业务号，如 102、104。","schema":{"type":["integer","string"],"minimum":0,"maximum":4294967295,"pattern":"^[0-9]+$"}}
+    ]
+  },
+  "download_file": {
+    "origin": "Tong.Bot 单流下载",
+    "summary": "下载 URL 或接收 base64，返回当前账号的临时上传句柄，不返回操作系统路径",
+    "params": [
+      {"name":"thread_count","type":"int","required":false,"description":"兼容接收并忽略的并发提示；仅单流读取，不启用并行分片。","schema":{"type":["integer","string"]}}
+    ],
+    "returns": "{ file }：账号隔离的临时句柄，有效期 300 秒。"
+  },
   "get_group_msg_history": {
     "origin": "SnowLuma.sign pagination extension",
     "params": [
+      {"name":"group_id","type":"uint","required":true,"role":"group_id","description":"群号","schema":{"type":["integer","string"],"minimum":1,"maximum":4294967295,"pattern":"^[0-9]+$"}},
+      {"name":"message_id","type":"int","role":"message_id","required":false,"default":0,"description":"本账号本群的本地索引。0 表示未指定；非零时不得同时指定非零 message_seq 或 cursor。","schema":{"type":["integer","string"],"minimum":0,"pattern":"^[0-9]+$"}},
+      {"name":"message_seq","type":"uint","required":false,"description":"群 QQ 原始序号；正值直接查群序号窗口，离线需命中索引。所有锚点为 0 或缺省时从最新消息向前查。","schema":{"type":["integer","string"],"minimum":0,"maximum":4294967295,"pattern":"^[0-9]+$"}},
+      {"name":"reverse_order","type":"bool","required":false,"default":true,"description":"有锚点时 true 查锚点及更旧消息，false 查锚点及更新消息。续页省略时继承游标方向。","schema":{"enum":[true,false,"true","false"]}},
+      {"name":"reverseOrder","type":"bool","required":false,"description":"reverse_order 的别名；两者不同或与游标冲突时拒绝。","schema":{"enum":[true,false,"true","false"]}},
       {
         "name": "cursor",
         "type": "string",
@@ -209,7 +241,8 @@
         "type": "int",
         "required": false,
         "schema": {
-          "type": "integer",
+          "type": ["integer", "string"],
+          "pattern": "^[0-9]+$",
           "minimum": 0,
           "maximum": 200
         },
@@ -254,14 +287,13 @@
                 "type": "array"
               },
               "message_id": {
-                "description": "非零有符号 32 位消息 ID，负值合法；必须原样保留",
+                "description": "本账号的稳定本地消息 ID，不是 QQ 序号",
                 "maximum": 2147483647,
-                "minimum": -2147483648,
-                "not": {
-                  "const": 0
-                },
+                "minimum": 1,
                 "type": "integer"
               },
+              "message_seq": {"type":"integer","description":"群 QQ 消息序号"},
+              "client_sequence": {"type":["integer","null"],"description":"客户端序号；不用于定位群历史"},
               "message_type": {
                 "enum": [
                   "private",
@@ -274,7 +306,7 @@
                 "type": "string"
               },
               "real_id": {
-                "description": "原始 message_id；旧历史记录缺失时可为 0",
+                "description": "与本地 message_id 相同，不是 QQ 序号",
                 "type": "integer"
               },
               "sender": {
@@ -370,6 +402,12 @@
   "get_friend_msg_history": {
     "origin": "SnowLuma.sign pagination extension",
     "params": [
+      {"name":"user_id","type":"uint","required":true,"role":"user_id","description":"私聊对方 QQ 号","schema":{"type":["integer","string"],"minimum":1,"maximum":4294967295,"pattern":"^[0-9]+$"}},
+      {"name":"message_id","type":"int","role":"message_id","required":false,"default":0,"description":"本账号本会话的本地索引。非零锚点最多一个，且不得同时使用 cursor。","schema":{"type":["integer","string"],"minimum":0,"pattern":"^[0-9]+$"}},
+      {"name":"message_seq","type":"uint","required":false,"description":"私聊消息头序号，必须在本会话唯一映射到正 NT 序号，缺失或歧义时失败；不当作本地 ID 或 NT 序号。","schema":{"type":["integer","string"],"minimum":0,"maximum":4294967295,"pattern":"^[0-9]+$"}},
+      {"name":"nt_sequence","type":"uint","required":false,"description":"显式 NT 序号可直接查私聊窗口；所有锚点为 0 或缺省时从最新消息向前漫游。","schema":{"type":["integer","string"],"minimum":0,"maximum":4294967295,"pattern":"^[0-9]+$"}},
+      {"name":"reverse_order","type":"bool","required":false,"default":true,"description":"有锚点时 true 查锚点及更旧消息，false 查锚点及更新消息。续页省略时继承游标方向。","schema":{"enum":[true,false,"true","false"]}},
+      {"name":"reverseOrder","type":"bool","required":false,"description":"reverse_order 的别名；两者不同或与游标冲突时拒绝。","schema":{"enum":[true,false,"true","false"]}},
       {
         "name": "cursor",
         "type": "string",
@@ -384,7 +422,8 @@
         "type": "int",
         "required": false,
         "schema": {
-          "type": "integer",
+          "type": ["integer", "string"],
+          "pattern": "^[0-9]+$",
           "minimum": 0,
           "maximum": 200
         },
@@ -433,14 +472,14 @@
                 "type": "array"
               },
               "message_id": {
-                "description": "非零有符号 32 位消息 ID，负值合法；必须原样保留",
+                "description": "本账号的稳定本地消息 ID，不是 QQ 序号",
                 "maximum": 2147483647,
-                "minimum": -2147483648,
-                "not": {
-                  "const": 0
-                },
+                "minimum": 1,
                 "type": "integer"
               },
+              "message_seq": {"type":"integer","description":"私聊消息头序号，与 NT 序号不同"},
+              "nt_sequence": {"type":["integer","null"],"description":"私聊远端序号窗口及撤回使用的 NT 序号"},
+              "client_sequence": {"type":["integer","null"],"description":"私聊引用使用的客户端序号"},
               "message_type": {
                 "enum": [
                   "private",
@@ -453,7 +492,7 @@
                 "type": "string"
               },
               "real_id": {
-                "description": "原始 message_id；旧历史记录缺失时可为 0",
+                "description": "与本地 message_id 相同，不是 NT 序号",
                 "type": "integer"
               },
               "sender": {
@@ -1012,7 +1051,7 @@
         "name": "message_seq",
         "type": "integer",
         "required": false,
-        "description": "远端 QQ 消息序号",
+        "description": "远端群消息的 QQ 序号；精确私聊查询使用 nt_sequence",
         "schema": {
           "type": "integer"
         }
@@ -2978,7 +3017,7 @@
             "string"
           ]
         },
-        "description": "本账号本地转发消息索引 ID（数字或十进制字符串）；其他字符串兼容资源 ID。显式非空 id 优先。"
+        "description": "本账号本地转发消息索引 ID（数字或十进制字符串）；其他字符串兼容资源 ID。与显式非空 id 同传时必须指向同一资源。"
       }
     ]
   },
@@ -4463,11 +4502,19 @@
   },
   "upload_group_file": {
     "origin": "Tong.Bot Rust runtime completion contract",
-    "returns": "{ file_id: string } 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。"
+    "returnsSchemaProperties": {
+      "busid": {"type":"integer"}, "publication_random": {"type":"integer"},
+      "uploaded": {"type":"boolean"}, "published": {"type":"boolean"}
+    },
+    "returns": "{ file_id, uploaded, published, busid?, publication_random? }；仅协商时 published=false。群文件发布不虚构 message_id。失败及超时保留 uploaded_resource_stages、uploaded_resources 等已确认回执，上传和消息投递状态分开。"
   },
   "upload_private_file": {
     "origin": "Tong.Bot Rust runtime completion contract",
-    "returns": "{ file_id: string } 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。"
+    "returnsSchemaProperties": {
+      "message_id": {"type":"integer","description":"实际发送并入库后返回的本地 ID"},
+      "uploaded": {"type":"boolean"}, "published": {"type":"boolean"}
+    },
+    "returns": "{ file_id, uploaded, published, message_id? }；仅协商时 published=false。失败及超时保留 uploaded_resource_stages、uploaded_resources 等已确认回执，上传和消息投递状态分开。"
   },
   "forward_friend_single_msg": {
     "origin": "Tong.Bot Rust runtime completion contract",

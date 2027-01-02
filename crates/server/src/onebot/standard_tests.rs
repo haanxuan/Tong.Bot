@@ -228,3 +228,136 @@ fn cq_raw_output_keeps_all_segments_and_escapes_parameters() {
     assert!(raw.contains("[CQ:image,url=https://example.test/a.png]"));
     assert!(!raw.contains("null"));
 }
+
+#[tokio::test]
+async fn trss_history_and_local_ids_round_trip_without_confusing_sequences() {
+    let (_temp, app, record) = fixture().await;
+    let manager = app.manager().unwrap();
+    // 账号已配置但未登录，走正式离线索引分支，不访问 QQ。
+    manager
+        .set_endpoint(
+            tong_runtime::remote::Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap(),
+        )
+        .await
+        .unwrap();
+    let root = manager.root_for(&record);
+    let event = json!({"post_type":"message","message_type":"private","time":100,"user_id":42,
+        "self_id":12345678,"message_seq":71,"nt_sequence":501,"message":[{"type":"text","data":{"text":"测试"}}]});
+    let row = messages::insert(&root, "fixture", event, 42)
+        .unwrap()
+        .unwrap();
+    {
+        let _blocked = manager.hold_accounts_for_test().await;
+        let mut frames = frames_with_budget(
+            app.clone(),
+            record.clone(),
+            json!({"action":"get_friend_msg_history","params":{"user_id":42},"echo":"budget"}),
+            Duration::from_millis(10),
+        );
+        let timeout = frames.next().await.unwrap();
+        assert_eq!(timeout["status"], "failed");
+        assert_eq!(timeout["wording"], "ACTION_TIMEOUT");
+        assert_eq!(timeout["echo"], "budget");
+        assert!(frames.next().await.is_none());
+    }
+    for (key, value) in [
+        ("message_seq", "71"),
+        ("nt_sequence", "501"),
+        ("message_id", "1"),
+    ] {
+        let result = last(app.clone(),record.clone(),json!({"action":"get_friend_msg_history",
+            "params":{"user_id":"42",(key):value,"count":"1","reverseOrder":false},"echo":"history"})).await;
+        assert_eq!(result["echo"], "history");
+        assert_eq!(result["retcode"], 0, "{result}");
+        let m = &result["data"]["messages"][0];
+        assert_eq!(m["message_id"], row["message_id"]);
+        assert_eq!(m["real_id"], row["message_id"]);
+        assert_eq!(m["message"][0]["data"]["text"], "测试");
+    }
+    for (action, params, reason) in [
+        (
+            "get_friend_msg_history",
+            json!({"user_id":42,"message_seq":"1"}),
+            "HISTORY_SEQUENCE_NOT_FOUND",
+        ),
+        (
+            "get_group_msg_history",
+            json!({"group_id":"42","message_id":"1","message_seq":71}),
+            "HISTORY_ANCHOR_CONFLICT",
+        ),
+        (
+            "get_group_msg_history",
+            json!({"group_id":42,"reverseOrder":false,"reverse_order":true}),
+            "HISTORY_DIRECTION_CONFLICT",
+        ),
+        (
+            "set_group_special_title",
+            json!({"group_id":42,"user_id":9,"duration":0}),
+            "GROUP_TITLE_DURATION_UNSUPPORTED",
+        ),
+    ] {
+        let result = last(
+            app.clone(),
+            record.clone(),
+            json!({"action":action,"params":params,"echo":{"seq":0}}),
+        )
+        .await;
+        assert_eq!(result["echo"], json!({"seq":0}));
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["wording"], reason);
+    }
+    for (action, key) in [
+        ("get_friend_msg_history", "user_id"),
+        ("get_group_msg_history", "group_id"),
+    ] {
+        let result = last(app.clone(),record.clone(),json!({"action":action,"params":{(key):"42","message_seq":"0","count":"0","reverseOrder":"true"},"echo":0})).await;
+        assert_eq!(result["data"]["source"], "not_queried");
+        assert_eq!(result["echo"], 0);
+    }
+    app.close().await.unwrap();
+}
+
+#[test]
+fn trss_contract_lists_actual_fields_and_aliases() {
+    let doc = |name: &str| &REGISTRY.docs[REGISTRY.names[name]];
+    for name in ["get_friend_msg_history", "get_group_msg_history"] {
+        let properties = &doc(name)["inputSchema"]["properties"];
+        for field in [
+            "message_id",
+            "message_seq",
+            "count",
+            "reverseOrder",
+            "reverse_order",
+            "cursor",
+        ] {
+            assert!(properties.get(field).is_some(), "{name}: {field}");
+        }
+        assert_eq!(
+            properties.get("nt_sequence").is_some(),
+            name == "get_friend_msg_history"
+        );
+        assert_eq!(properties["count"]["default"], 20);
+        assert_eq!(properties["reverse_order"]["default"], true);
+    }
+    assert_eq!(doc("send_group_sign")["name"], "set_group_sign");
+    assert_eq!(doc("set_group_special_title")["coverage"], "部分支持");
+    for (name, key, default) in [
+        ("set_group_special_title", "duration", json!(-1)),
+        ("set_friend_add_request", "remark", json!("")),
+        ("delete_group_file", "busid", json!(102)),
+    ] {
+        assert_eq!(
+            doc(name)["inputSchema"]["properties"][key]["default"],
+            default
+        );
+    }
+    assert_eq!(
+        doc("upload_private_file")["returnsSchema"]["properties"]["message_id"]["type"],
+        "integer"
+    );
+    assert!(
+        doc("upload_group_file")["returnsSchema"]["properties"]
+            .get("message_id")
+            .is_none()
+    );
+}

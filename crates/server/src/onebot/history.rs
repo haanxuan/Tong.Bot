@@ -1,5 +1,7 @@
 use super::*;
 use base64::Engine;
+mod anchor;
+use anchor::{Anchor, requested_direction};
 #[cfg(test)]
 mod paging_tests;
 #[cfg(feature = "synthetic-peer")]
@@ -32,9 +34,8 @@ fn resume(p: &Value, record: &Record, kind: &str, peer: u32) -> Result<Option<Cu
         || cursor.owner != record.uin
         || cursor.kind != kind
         || cursor.peer != peer
-        || number(p, "message_id", Some(0))? != 0
-        || p.get("reverse_order")
-            .is_some_and(|_| boolean(p, "reverse_order", true).ok() != Some(cursor.older))
+        || anchor::parse(p, kind)? != Anchor::Latest
+        || requested_direction(p)?.is_some_and(|requested| requested != cursor.older)
         || (!cursor.roam && cursor.sequence == 0)
         || (cursor.roam && (kind != "private" || !cursor.older || cursor.time == 0))
     {
@@ -47,9 +48,9 @@ fn next(cursor: Cursor) -> Value {
         .encode(serde_json::to_vec(&cursor).unwrap())
         .into()
 }
-fn direction(p: &Value, anchor: i64, resumed: Option<&Cursor>) -> Result<bool, Value> {
-    let requested = boolean(p, "reverse_order", true)?;
-    Ok(resumed.map_or(anchor == 0 || requested, |c| c.older))
+fn direction(p: &Value, anchor: Anchor, resumed: Option<&Cursor>) -> Result<bool, Value> {
+    let requested = requested_direction(p)?.unwrap_or(true);
+    Ok(resumed.map_or(anchor == Anchor::Latest || requested, |c| c.older))
 }
 fn indexed_group_sequence(local: &Value, anchor: i64) -> Result<u32, Value> {
     let sequence = local["messages"][0]["message_seq"]
@@ -310,14 +311,16 @@ where
 }
 pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Value, Value> {
     let peer = id(p, "user_id")?;
-    let anchor = number(p, "message_id", Some(0))?;
+    let anchor = anchor::parse(p, "private")?;
     let count = number(p, "count", Some(20))?;
     if !(0..=200).contains(&count) {
         return Err(bad());
     }
     let resumed = resume(p, record, "private", peer as u32)?;
     let older = direction(p, anchor, resumed.as_ref())?;
-    let roam = resumed.as_ref().map_or(anchor == 0, |c| c.roam);
+    let roam = resumed
+        .as_ref()
+        .map_or(anchor == Anchor::Latest, |c| c.roam);
     let manager = app.manager.as_ref().unwrap();
     let root = manager.root_for(record);
     if count == 0 {
@@ -331,31 +334,30 @@ pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Val
         if resumed.is_some() {
             return Err(failed(100, "ACCOUNT_OFFLINE"));
         }
-        let mut v = messages::run(root.clone(), move |root| {
-            messages::history(root, "private", peer, anchor, count as u32, older)
-        })
-        .await
-        .map_err(from_error)?;
-        v["source"] = "local_index".into();
-        v["partial"] = true.into();
-        return Ok(v);
+        return anchor::offline(root, "private", peer, anchor, count as u32, older).await;
     }
-    let uid = operations::uid(app, record, peer as u32).await?;
-    let seq = if let Some(cursor) = &resumed {
-        cursor.sequence
-    } else if anchor == 0 {
-        0
-    } else {
-        let v = messages::run(root.clone(), move |root| {
-            messages::history(root, "private", peer, anchor, 1, older)
+    let seq = match (resumed.as_ref(), anchor) {
+        (Some(c), _) => c.sequence,
+        (_, Anchor::Latest) => 0,
+        (_, Anchor::Nt(nt)) => nt,
+        (_, Anchor::Sequence(seq)) => messages::run(root, move |root| {
+            messages::private_history_anchor(root, peer as u32, seq, false).map(|(_, nt)| nt)
         })
         .await
-        .map_err(from_error)?;
-        v["messages"][0]["nt_sequence"]
-            .as_u64()
-            .filter(|n| *n > 0 && *n <= u32::MAX.into())
-            .ok_or_else(|| failed(100, "HISTORY_NT_SEQUENCE_MISSING"))? as u32
+        .map_err(from_error)?,
+        (_, Anchor::Local(id)) => {
+            let v = messages::run(root, move |root| {
+                messages::history(root, "private", peer, id, 1, older)
+            })
+            .await
+            .map_err(from_error)?;
+            v["messages"][0]["nt_sequence"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= u32::MAX.into())
+                .ok_or_else(|| failed(100, "HISTORY_NT_SEQUENCE_MISSING"))? as u32
+        }
     };
+    let uid = operations::uid(app, record, peer as u32).await?;
     let mut cursor = (
         (core::clock_micros().map_err(from_error)? / 1_000_000)
             .saturating_add(1)
@@ -420,7 +422,7 @@ pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Val
 }
 pub(super) async fn group(app: &App, record: &Record, p: &Value) -> Result<Value, Value> {
     let group = id(p, "group_id")?;
-    let anchor = number(p, "message_id", Some(0))?;
+    let anchor = anchor::parse(p, "group")?;
     let count = number(p, "count", Some(20))?;
     if !(0..=200).contains(&count) {
         return Err(bad());
@@ -434,52 +436,50 @@ pub(super) async fn group(app: &App, record: &Record, p: &Value) -> Result<Value
             json!({"messages":[],"source":"not_queried","partial":false,"next_cursor":p.get("cursor").cloned().unwrap_or(Value::Null)}),
         );
     }
-    let local = messages::run(root.clone(), move |root| {
-        messages::history(root, "group", group, anchor, 1, older)
-    })
-    .await
-    .map_err(from_error)?;
     let account = manager.account(Some(record.id)).await.map_err(from_error)?;
     if !account.status().await.online {
         if resumed.is_some() {
             return Err(failed(100, "ACCOUNT_OFFLINE"));
         }
-        let mut v = messages::run(root.clone(), move |root| {
-            messages::history(root, "group", group, anchor, count as u32, older)
-        })
-        .await
-        .map_err(from_error)?;
-        v["source"] = "local_index".into();
-        v["partial"] = true.into();
-        return Ok(v);
-    }
-    let mut sequence = if let Some(cursor) = &resumed {
-        cursor.sequence
-    } else {
-        indexed_group_sequence(&local, anchor)?
-    };
-    if resumed.is_none() && anchor == 0 {
-        let snapshot = manager
-            .roster(
-                record,
-                Kind::GroupDetail(group as u32),
-                true,
-                Some(group as u32),
-            )
-            .await
-            .map_err(from_error)?;
-        let Snapshot::Detail(detail) = &*snapshot else {
-            unreachable!()
-        };
-        sequence = detail["last_sequence"]
-            .as_u64()
-            .filter(|n| *n <= u32::MAX.into())
-            .ok_or_else(|| failed(100, "HISTORY_SEQUENCE_MISSING"))? as u32;
-        if sequence == 0 {
-            return Ok(json!({"messages":[],"source":"qq","partial":false,"next_cursor":null}));
-        }
+        return anchor::offline(root, "group", group, anchor, count as u32, older).await;
     }
     let generation = account.status().await.generation;
+    let sequence = match (resumed.as_ref(), anchor) {
+        (Some(c), _) => c.sequence,
+        (_, Anchor::Sequence(seq)) => seq,
+        (_, Anchor::Nt(_)) => return Err(bad()),
+        (_, Anchor::Local(id)) => {
+            let local = messages::run(root, move |root| {
+                messages::history(root, "group", group, id, 1, older)
+            })
+            .await
+            .map_err(from_error)?;
+            indexed_group_sequence(&local, id)?
+        }
+        (_, Anchor::Latest) => {
+            let snapshot = manager
+                .roster(
+                    record,
+                    Kind::GroupDetail(group as u32),
+                    true,
+                    Some(group as u32),
+                )
+                .await
+                .map_err(from_error)?;
+            let Snapshot::Detail(detail) = &*snapshot else {
+                unreachable!()
+            };
+            let sequence = detail["last_sequence"]
+                .as_u64()
+                .filter(|n| *n <= u32::MAX.into())
+                .ok_or_else(|| failed(100, "HISTORY_SEQUENCE_MISSING"))?
+                as u32;
+            if sequence == 0 {
+                return Ok(json!({"messages":[],"source":"qq","partial":false,"next_cursor":null}));
+            }
+            sequence
+        }
+    };
     scan(
         Cursor {
             version: 1,
@@ -627,6 +627,9 @@ mod tests {
         assert!(resume(&p, &other, "private", 9).is_err());
         for extra in [
             json!({"message_id":1}),
+            json!({"message_seq":"1"}),
+            json!({"nt_sequence":1}),
+            json!({"reverseOrder":"false"}),
             json!({"reverse_order":false}),
             json!({"reverse_order":"bad"}),
         ] {
@@ -646,9 +649,9 @@ mod tests {
     }
     #[test]
     fn history_does_not_ignore_invalid_direction_or_missing_anchor_sequence() {
-        assert!(direction(&json!({"reverse_order":"bad"}), 0, None).is_err());
-        assert!(direction(&json!({"reverse_order":false}), 0, None).unwrap());
-        assert!(!direction(&json!({"reverse_order":false}), 1, None).unwrap());
+        assert!(direction(&json!({"reverse_order":"bad"}), Anchor::Latest, None).is_err());
+        assert!(direction(&json!({"reverse_order":false}), Anchor::Latest, None).unwrap());
+        assert!(!direction(&json!({"reverse_order":false}), Anchor::Local(1), None).unwrap());
         for v in [
             json!({"messages":[]}),
             json!({"messages":[{"message_seq":u64::from(u32::MAX)+1}]}),

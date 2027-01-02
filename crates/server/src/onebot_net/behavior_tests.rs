@@ -21,6 +21,8 @@ fn persisted_behavior_survives_restore_and_legacy_settings_keep_defaults() {
     assert_eq!(settings.request_timeout_seconds, 4);
     assert!(!settings.accepts(&json!({"post_type":"message_sent"})));
     assert!(!settings.accepts(&json!({"post_type":"message","self_id":123,"user_id":123})));
+    assert!(!settings.accepts(&json!({"post_type":"message","self_id":"123","user_id":123})));
+    assert!(!settings.accepts(&json!({"post_type":"message","self_id":123,"user_id":"123"})));
     assert!(settings.accepts(&json!({"post_type":"message","self_id":123,"user_id":456})));
     assert!(!settings.accepts(&json!({"post_type":"unknown"})));
 }
@@ -102,15 +104,24 @@ async fn reverse_connections_obey_self_message_filter_reconnect_and_handshake_ti
         );
     }
     let events = app.events.scoped(&id.to_string());
-    events.publish_onebot(
-        &record.uin,
-        json!({"post_type":"message_sent","self_id":12345678,"user_id":12345678,"marker":"self"}),
+    // 走真实回执入库和事件出口，而不是直接向广播通道塞一个模拟事件。
+    let sent = json!({"post_type":"message_sent","message_type":"group","group_id":99,
+        "self_id":12345678,"user_id":12345678,"marker":"self","time":100,"message_seq":500,
+        "message_random":77,"client_sequence":88,"message":[{"type":"text","data":{"text":"测试"}}]});
+    let saved = onebot::save_sent(&app, &record, "first", sent.clone(), 99).unwrap();
+    assert_eq!(
+        onebot::save_sent(&app, &record, "alias", sent, 99).unwrap(),
+        saved
     );
     events.publish_onebot(
         &record.uin,
         json!({"post_type":"message","self_id":12345678,"user_id":87654321,"marker":"other"}),
     );
-    for (token, expected) in [("Bearer self", "self"), ("Bearer others", "other")] {
+    for (token, expected) in [
+        ("Bearer self", "self"),
+        ("Bearer others", "other"),
+        ("Bearer self", "other"),
+    ] {
         let message = tokio::time::timeout(
             Duration::from_secs(3),
             sockets.get_mut(token).unwrap().next(),
@@ -119,10 +130,12 @@ async fn reverse_connections_obey_self_message_filter_reconnect_and_handshake_ti
         .unwrap()
         .unwrap()
         .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&message.into_text().unwrap()).unwrap()["marker"],
-            expected
-        );
+        let event = serde_json::from_str::<Value>(&message.into_text().unwrap()).unwrap();
+        assert_eq!(event["marker"], expected);
+        if expected == "self" {
+            assert_eq!(event["post_type"], "message_sent");
+            assert_eq!(event["message_id"], saved);
+        }
     }
     let mut socket = sockets.remove("Bearer others").unwrap();
     socket.close(None).await.unwrap();

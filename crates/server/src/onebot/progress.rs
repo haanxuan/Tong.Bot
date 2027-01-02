@@ -79,15 +79,24 @@ pub(super) fn uploaded(id: &str, stage: &str) {
         append("uploaded_resources", json!(id));
     }
 }
+/// 最终资源已上传，后续发送可以更新检查点但不能抹掉上传回执。
+pub(super) fn confirmed_upload(fields: Value) {
+    let _ = RECEIPTS.try_with(|receipts| {
+        let mut receipts = receipts.borrow_mut();
+        receipts["upload_delivery"] = "server-accepted".into();
+        receipts
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    });
+}
 pub(super) fn timeout(code: &str) -> Value {
     let mut error = failed(100, code);
     error["delivery"] = QUERY
-        .try_with(|query| {
-            if query.borrow()["delivery"] == "not-sent" {
-                "not-sent"
-            } else {
-                "unknown"
-            }
+        .try_with(|query| match query.borrow()["delivery"].as_str() {
+            Some("not-sent") => "not-sent",
+            Some("server-accepted") => "server-accepted",
+            _ => "unknown",
         })
         .unwrap_or("unknown")
         .into();
@@ -96,6 +105,10 @@ pub(super) fn timeout(code: &str) -> Value {
 fn receipts(mut error: Value) -> Value {
     RECEIPTS.with(|receipts| {
         for (key, value) in receipts.borrow().as_object().unwrap() {
+            if !value.is_array() {
+                error[key] = value.clone();
+                continue;
+            }
             let mut all = value.as_array().unwrap().clone();
             for row in error[key].as_array().into_iter().flatten() {
                 if !all.contains(row) {
@@ -252,5 +265,25 @@ mod tests {
             .unwrap_err();
         assert!(error["data"].is_null());
         assert!(error.get("next_cursor").is_none());
+    }
+}
+
+#[tokio::test]
+async fn timeout_retains_final_upload_and_known_delivery_across_send_checkpoints() {
+    for state in ["not-sent", "unknown", "server-accepted"] {
+        let error = run(Duration::from_millis(5), async {
+            append("uploaded_resources", json!("final"));
+            confirmed_upload(json!({"res_id":"final","forward_id":"final"}));
+            checkpoint(json!({"delivery":state}));
+            std::future::pending().await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error["message"], "ACTION_TIMEOUT");
+        assert_eq!(error["delivery"], state);
+        assert_eq!(error["upload_delivery"], "server-accepted");
+        assert_eq!(error["forward_id"], "final");
+        assert_eq!(error["res_id"], "final");
+        assert!(error.get("upload_batch_delivery").is_none());
     }
 }

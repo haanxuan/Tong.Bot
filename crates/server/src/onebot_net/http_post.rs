@@ -64,6 +64,7 @@ async fn post_event(ep: &Endpoint, client: &reqwest::Client, event: &Value) {
     // Only message/request events define quick operations. In particular a
     // generic receiver's response must not turn a heartbeat into a write action.
     if !matches!(event["post_type"].as_str(), Some("message" | "request"))
+        || self_message(event)
         || response.status() == StatusCode::NO_CONTENT
     {
         return;

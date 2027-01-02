@@ -936,6 +936,9 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     let resource = core::forward::upload_response(&rsp.body)
         .map_err(|error| preparation_error(business_error(error), &uploaded))?;
     progress::append("uploaded_resources", json!(resource));
+    if !upload {
+        progress::confirmed_upload(json!({"res_id":resource,"forward_id":resource}));
+    }
     if upload {
         let mut out = json!({"message_id":0,"message_id_available":false,"res_id":resource,"forward_id":resource});
         if let Some(g) = group {

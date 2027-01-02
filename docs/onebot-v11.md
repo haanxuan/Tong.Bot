@@ -5,6 +5,7 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 ## 能力与合同
 
 - [动作支持矩阵](ONEBOT11_MATRIX.md)：逐项动作、参数、实现位置和边界。
+- [TRSS-Yunzai 调用对照](onebot-trss.md)：非频道 action、消息序号、自身消息防回环及 60 秒限制。
 - [协议与执行说明](ONEBOT11.md)：SSO、消息、分页、结果语义和验证记录。
 - [迁入与实现证据](tong-api-support.md)：来源、增量实现及验收范围。
 - [运行时目录快照](onebot-runtime-catalog.json)：规范动作、别名、参数和返回 schema；在线实例以 `GET /admin/api/catalog` 为准。
@@ -49,7 +50,7 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | --- | --- | --- |
 | `message`（群） | `time`、`self_id`、`post_type`、`message_type`、`sub_type`、`message_id`、`user_id`、`group_id`、`anonymous`、`message`、`raw_message`、`font`、`sender{user_id,nickname,card,role}` | `sender.role` 为 `owner` / `admin` / `member`；`card` 是群名片，`nickname` 是 QQ 昵称。扩展字段：`message_seq`、`message_random`、`client_sequence`、`nt_sequence`、`qq_message_id`、`completeText`、`unsupportedFields` |
 | `message`（私聊） | 同上，`sub_type` 为 `friend` 或 `group`，另有 `target_id` | `sender` 只有 `user_id` 与 `nickname` |
-| `message_sent` | `sender` 与消息事件同形 | 扩展事件；普通发送与文件发送都带 `sender` |
+| `message_sent` | `sender` 与消息事件同形 | 本地发送经确认并入库，或收到自身 QQ 消息推送；按稳定消息 ID 去重。按连接启用 `reportSelfMessage` 且订阅 `message` 才上报；云崽自动回复连接建议关闭。 |
 | `notice` | `group_increase`(approve/invite)、`group_decrease`(leave/kick/kick_me)、`group_admin`(set/unset)、`group_recall`、`friend_recall`、群 `notify/poke` | 操作者未知时 `operator_id=0` 并标 `operator_id_available=false`；撤回未索引时 `message_id=0` 并标 `message_id_available=false` |
 | 扩展通知 | 私聊 `notify/poke`（`peer_id`）、`group_msg_emoji_like` | 不属于官方 V11 标准通知 |
 | `request` | `friend`、`group`(add/invite) | `flag` 可用于申请处理；好友附言保留推送值，群申请 `comment` 暂为空 |
@@ -108,7 +109,8 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 - 群人数上限优先采用 NT 群列表，旧群详情作为回退；`max_member_count_source` 和 `max_member_count_available` 标明来源及可用性。真实接口若报告现有人数超过上限，会保留原值并标记 `member_count_exceeds_max`，不猜测 1000/2000 等容量。群详情另提供头像 URL、群备注别名以及服务端实际返回的全群/本人禁言时间戳。
 - `set_restart.delay` 为毫秒（0–60000），立即返回 `status=async, retcode=1`，保留 `echo`。
 - `set_group_leave.is_dismiss=true` 明确返回 `GROUP_DISMISS_UNSUPPORTED`；`false` 走普通退群，不忽略解散参数、不冒充成功。
-- `get_image.file` / 未转换的 `get_record.file` 仍为资源 URL，而非标准本地路径；语音转换以 `converted_file` 上传句柄扩展返回。这三项动作标记为部分支持。媒体工具、旧匿名功能及部分发送段仍有限制，见矩阵。
+- `set_group_special_title.duration` 只确认永久值（省略或 `-1`）；其他整数返回 `GROUP_TITLE_DURATION_UNSUPPORTED`，不写入永久头衔。
+- `get_image.file` / 未转换的 `get_record.file` 仍为资源 URL，而非标准本地路径；语音转换以 `converted_file` 上传句柄扩展返回。退群、头衔、图片与语音查询四项动作标记为部分支持。媒体工具、旧匿名功能及部分发送段仍有限制，见矩阵。
 
 ## 本地验证
 

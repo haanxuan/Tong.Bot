@@ -84,16 +84,18 @@ impl Default for Settings {
         }
     }
 }
+fn self_message(event: &Value) -> bool {
+    event["post_type"] == "message_sent"
+        || (event["post_type"] == "message"
+            && onebot::integer(&event["self_id"])
+                .is_some_and(|id| id > 0 && Some(id) == onebot::integer(&event["user_id"])))
+}
 impl Settings {
     fn accepts(&self, event: &Value) -> bool {
         let Some(kind) = event["post_type"].as_str() else {
             return false;
         };
-        let self_message = kind == "message_sent"
-            || (kind == "message"
-                && event["self_id"].as_u64().is_some()
-                && event["self_id"].as_u64() == event["user_id"].as_u64());
-        (!self_message || self.report_self_message)
+        (!self_message(event) || self.report_self_message)
             && self.event_types.contains(if kind == "message_sent" {
                 "message"
             } else {

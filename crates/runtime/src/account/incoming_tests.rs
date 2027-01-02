@@ -807,3 +807,31 @@ async fn group_join_rejects_wrong_uid_without_retry_or_cache_write() {
         "PROFILE_OWNER_MISMATCH"
     );
 }
+
+#[tokio::test]
+async fn history_is_silent_and_only_one_real_push_survives_reconnect() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Events::new().scoped("history-account");
+    let account = Account::new(temp.path().join(".private"), events.clone(), true);
+    let mut output = events.onebot_events(OWNER);
+    for mut message in [group_message(51), private_message(52, None)] {
+        let history = crate::messages::history_message(&account.root, OWNER, &message).unwrap();
+        assert!(output.try_recv().is_err());
+        for generation in [1, 2] {
+            let mut seen = RecentIds::default();
+            for _ in 0..2 {
+                account
+                    .receive_message(&account.root, OWNER, generation, message.clone(), &mut seen)
+                    .await;
+            }
+            if generation == 1 {
+                let event = output.try_recv().unwrap();
+                assert_eq!(event["post_type"], "message");
+                assert_eq!(event["message_id"], history["message_id"]);
+            }
+            assert!(output.try_recv().is_err());
+            message.event_id.push('x');
+        }
+    }
+    assert_eq!(account.status().await.received_messages, 2);
+}

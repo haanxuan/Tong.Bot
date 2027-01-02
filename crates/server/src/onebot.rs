@@ -326,7 +326,10 @@ impl Handler {
         }
     }
     fn coverage(self, name: &str) -> &'static str {
-        if matches!(name, "set_group_leave" | "get_image" | "get_record") {
+        if matches!(
+            name,
+            "set_group_leave" | "set_group_special_title" | "get_image" | "get_record"
+        ) {
             return "部分支持";
         }
         if matches!(
@@ -523,6 +526,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 fn reason(name: &str, category: &str) -> &'static str {
     match name {
         "set_group_leave" => "GROUP_DISMISS_UNSUPPORTED",
+        "set_group_special_title" => "GROUP_TITLE_DURATION_UNSUPPORTED",
         "get_image" | "get_record" => "RESOURCE_FILE_IS_URL_OR_UPLOAD_HANDLE",
         "fetch_ptt_text" => "PTT_INDEXED_SOURCE_SCOPED_CALLBACK_20_SECONDS",
         "recall_poke" => "OBSERVED_OWNER_POKE_GROUP_UID_FALLBACK_OPT_IN",
@@ -614,7 +618,7 @@ pub(super) fn ok(v: Value) -> Value {
 pub(super) fn failed(code: u16, msg: &str) -> Value {
     json!({"status":"failed","retcode":code,"data":null,"message":msg,"wording":msg})
 }
-fn integer(v: &Value) -> Option<i64> {
+pub(super) fn integer(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str()?.parse().ok())
 }
 pub(super) fn number(p: &Value, key: &str, default: Option<i64>) -> Result<i64, Value> {
@@ -1115,6 +1119,37 @@ async fn observed_contact(
     .map_err(from_error)
 }
 
+/// 仅处理 QQ 已确认接受的发送。提交后立即发布，不能再插入可取消的等待点。
+pub(super) fn save_sent(
+    app: &App,
+    record: &Record,
+    key: &str,
+    mut event: Value,
+    peer: i64,
+) -> Result<Value, Value> {
+    let root = app.manager.as_ref().unwrap().root_for(record);
+    if event["message_type"] == "private" {
+        // 发送回执给出 NT 序号，私聊消息头的原始序号则是客户端序号。
+        event["message_seq"] = event["client_sequence"].clone();
+    } else {
+        event["anonymous"] = Value::Null;
+    }
+    let (saved, publish) = messages::record_sent(&root, key, event, peer)
+        .map_err(|e| {
+            let mut error = from_error(e);
+            error["delivery"] = "server-accepted".into();
+            error
+        })?
+        .ok_or_else(file_upload::accepted_index_conflict)?;
+    let id = saved["message_id"].clone();
+    if publish {
+        app.events
+            .scoped(&record.id.to_string())
+            .publish_onebot(&record.uin, saved);
+    }
+    Ok(id)
+}
+
 async fn execute(
     app: &App,
     record: &Record,
@@ -1555,10 +1590,7 @@ async fn execute(
                 r["delivery"] = receipt.delivery.into();
                 return Err(r);
             }
-            // `message_sent` carries the same sender shape as an incoming
-            // message event. The local account is the sender, so its nickname
-            // comes from the authenticated profile and a group membership gives
-            // the card and role.
+            progress::checkpoint(json!({"delivery":"server-accepted","read_stage":"sender"}));
             let mut sender = local_sender(&account, self_id as u32).await;
             let identity = if private {
                 None
@@ -1590,18 +1622,8 @@ async fn execute(
                     event["group_id"] = g.into();
                 }
             }
-            let saved = messages::insert(&root, &request_id, event, group)
-                .map_err(|e| {
-                    let mut v = from_error(e);
-                    v["delivery"] = "server-accepted".into();
-                    v
-                })?
-                .ok_or_else(|| {
-                    let mut error = failed(100, "MESSAGE_INDEX_CONFLICT");
-                    error["delivery"] = "server-accepted".into();
-                    error
-                })?;
-            Ok(json!({"message_id":saved["message_id"],"delivery":"server-accepted"}))
+            let id = save_sent(app, record, &request_id, event, group)?;
+            Ok(json!({"message_id":id,"delivery":"server-accepted"}))
         }
         Handler::TestStream => {
             if boolean(p, "error", false)? {
@@ -1634,6 +1656,19 @@ pub(super) fn stream_action(r: &Value) -> bool {
         .is_some_and(|i| REGISTRY.docs[*i]["stream"] == true)
 }
 pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream<'static, Value> {
+    frames_with_budget(
+        app,
+        record,
+        request,
+        Duration::from_secs(ACTION_TIMEOUT_SECONDS),
+    )
+}
+pub(super) fn frames_with_budget(
+    app: Arc<App>,
+    record: Record,
+    request: Value,
+    budget: Duration,
+) -> BoxStream<'static, Value> {
     async_stream::stream! {
         use base64::Engine;
         let started = Instant::now();
@@ -1686,7 +1721,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
                     }
                 }
             } else {
-                match progress::run(Duration::from_secs(ACTION_TIMEOUT_SECONDS),tong_runtime::logging::REQUEST_ID.scope(request_id.clone(), execute(&app, &record, handler, doc, params))).await {
+                match progress::run(budget,tong_runtime::logging::REQUEST_ID.scope(request_id.clone(), execute(&app, &record, handler, doc, params))).await {
                     Ok(data) if doc["name"] == "set_restart" => json!({"status":"async","retcode":1,"data":data}),
                     Ok(data) => ok(data),
                     Err(failure) => failure,

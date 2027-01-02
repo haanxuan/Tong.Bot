@@ -105,13 +105,13 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
         .iter()
         .filter(|action| action["coverage"] == "部分支持")
         .collect();
-    assert_eq!(partial.len(), 3);
+    assert_eq!(partial.len(), 4);
     assert_eq!(
         partial
             .iter()
             .map(|action| 1 + action["aliases"].as_array().unwrap().len())
             .sum::<usize>(),
-        3
+        4
     );
     let action = |name: &str| {
         catalog
@@ -311,6 +311,31 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
             "INVALID_PARAMS",
         ),
         ("recall_poke", json!({"poke_id":"bad"}), "INVALID_PARAMS"),
+        (
+            "set_group_special_title",
+            json!({"group_id":"42","user_id":"17","special_title":"测试","duration":"3600"}),
+            "GROUP_TITLE_DURATION_UNSUPPORTED",
+        ),
+        (
+            "set_group_special_title",
+            json!({"group_id":42,"user_id":17,"duration":null}),
+            "INVALID_PARAMS",
+        ),
+        (
+            "delete_group_file",
+            json!({"group_id":"42","file_id":"test","busid":-1}),
+            "INVALID_PARAMS",
+        ),
+        (
+            "get_group_msg_history",
+            json!({"group_id":42,"message_id":1,"message_seq":"1"}),
+            "HISTORY_ANCHOR_CONFLICT",
+        ),
+        (
+            "get_friend_msg_history",
+            json!({"user_id":"42","count":"0","reverseOrder":false,"reverse_order":true}),
+            "HISTORY_DIRECTION_CONFLICT",
+        ),
         (
             "get_group_msg_history",
             json!({"group_id":42,"count":0,"reverse_order":"bad"}),
