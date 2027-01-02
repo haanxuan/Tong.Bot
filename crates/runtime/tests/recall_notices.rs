@@ -183,3 +183,39 @@ fn private_recall_requires_one_nt_match_for_the_owner_peer_and_author() {
         "MESSAGE_IDENTITY_CONFLICT"
     );
 }
+
+#[test]
+fn group_recall_must_not_infer_a_unique_match_from_truncated_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    messages::remember_identity(&root, "u_author", 456).unwrap();
+    let db = rusqlite::Connection::open(root.join("messages.sqlite")).unwrap();
+    let store = |id, time, random| {
+        let row = json!({"message_type":"group","group_id":77,"user_id":456,"self_id":123,
+            "time":time,"message_seq":33,"message_random":random,"message":[]});
+        db.execute(
+            "INSERT INTO messages(id,identity,kind,peer,timestamp,event) VALUES(?1,?1,'group',77,?2,?3)",
+            rusqlite::params![id, time, row.to_string()],
+        ).unwrap();
+    };
+    // 16 条以内仍可用时间和随机数排除同号记录。
+    store(1, 100, 44);
+    store(2, 101, 44);
+    for id in 3..=16 {
+        store(id, 100, 45);
+    }
+    let found = messages::recall(&root, 123, "u_owner", notice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(found["message_id"], 1);
+
+    // 首尾两条都匹配，不能因查询顺序不同而只认其中一条。
+    store(17, 100, 45);
+    store(18, 100, 44);
+    let mut n = notice();
+    n.identity = "overflow".into();
+    assert_eq!(
+        messages::recall(&root, 123, "u_owner", n).unwrap_err().code,
+        "MESSAGE_IDENTITY_CONFLICT"
+    );
+}
