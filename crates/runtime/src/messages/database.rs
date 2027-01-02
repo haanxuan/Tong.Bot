@@ -266,6 +266,21 @@ pub(super) fn open_with_timeout(root: &Path, wait: Duration) -> ReceiveResult<Le
     })
 }
 
+const JOB_LIMIT: usize = 8;
+
+#[cfg(test)]
+tokio::task_local! { static TEST_JOB_SLOTS: Arc<tokio::sync::Semaphore>; }
+
+#[cfg(test)]
+impl Database {
+    // 虚拟时钟不能感知其他运行时正在执行的阻塞任务。仅为显式选用的
+    // 测试隔离名额，作用域内的并发、排队和取消仍走同一套限制。
+    pub(crate) async fn with_isolated_jobs<F: Future>(work: F) -> F::Output {
+        let slots = Arc::new(tokio::sync::Semaphore::new(JOB_LIMIT));
+        TEST_JOB_SLOTS.scope(slots, work).await
+    }
+}
+
 /// Bound queued/running blocking work, not just the number of SQLite handles.
 /// The permit lives inside the job so caller cancellation cannot release it early.
 pub async fn run<T: Send + 'static>(
@@ -273,14 +288,14 @@ pub async fn run<T: Send + 'static>(
     work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    let permit = SLOTS
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| Error {
-            code: "MESSAGE_INDEX_IO",
-        })?;
+    let slots = SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(JOB_LIMIT)))
+        .clone();
+    #[cfg(test)]
+    let slots = TEST_JOB_SLOTS.try_with(Arc::clone).unwrap_or(slots);
+    let permit = slots.acquire_owned().await.map_err(|_| Error {
+        code: "MESSAGE_INDEX_IO",
+    })?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _database = Database::new(&root);

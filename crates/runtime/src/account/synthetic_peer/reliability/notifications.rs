@@ -136,9 +136,18 @@ async fn demotion_recovers_after_first_lock_wait_in_drain_order() {
             peer.write_all(&response(sso::PUSH, seq, body, UIN))
                 .await
                 .unwrap();
-            timeout(Duration::from_secs(1), ack(&mut peer))
-                .await
-                .unwrap();
+            timeout(Duration::from_secs(1), async {
+                ack(&mut peer).await;
+                // 收到 ACK 不代表已经取得数据库名额。首帧须进入写锁等待，
+                // 再送普通消息并断流，否则可能只测到并行用例造成的排队。
+                if seq == 401 {
+                    while h.account._database.running_jobs() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
         }
         peer.shutdown().await.unwrap();
         wait_draining(&h).await;

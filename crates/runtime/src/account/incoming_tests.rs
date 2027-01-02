@@ -3,6 +3,7 @@ use crate::core::{
     codec::{bytes as b, uint as u},
     message::Message,
 };
+use crate::messages::Database;
 use crate::roster::{Kind, Snapshot};
 use tokio::io::AsyncWriteExt;
 
@@ -781,7 +782,11 @@ async fn group_join_timeout_is_bounded_and_does_not_claim_notice() {
     assert!(joins.handle(join_notice(42)).await.unwrap().is_none());
     // 不回复任何请求，用虚拟时钟走完三次超时及两次退避。
     let start = Instant::now();
-    let result = timeout(Duration::from_secs(11), joins.finish_next()).await;
+    let result = timeout(
+        Duration::from_secs(11),
+        Database::with_isolated_jobs(joins.finish_next()),
+    )
+    .await;
     assert_eq!(result.unwrap(), Some(()));
     assert!(start.elapsed() >= Duration::from_millis(10250));
     assert_eq!(joins.len(), 0);
@@ -817,9 +822,10 @@ async fn group_join_queue_wait_does_not_consume_request_attempts() {
     // 第九人至少等两轮才能发出首个请求，等待时间超过单次请求超时。
     assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
     assert_eq!(rx.len(), 4);
-    timeout(Duration::from_secs(30), async {
-        while joins.finish_next().await.is_some() {}
-    })
+    timeout(
+        Duration::from_secs(30),
+        Database::with_isolated_jobs(async { while joins.finish_next().await.is_some() {} }),
+    )
     .await
     .unwrap();
     let mut attempts = HashMap::new();
