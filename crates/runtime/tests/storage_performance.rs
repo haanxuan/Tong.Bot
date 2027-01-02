@@ -106,7 +106,18 @@ fn sync_batch_rolls_back_messages_and_metadata_on_invalid_message() {
         messages::recent_with_details(&root, 10).unwrap(),
         (vec![], None, None)
     );
-    messages::save_sync(
+    let conn = Connection::open(root.join("messages.sqlite")).unwrap();
+    let row_counts = || {
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM history_only)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(row_counts(), (0, 0));
+
+    let () = messages::save_sync(
         &root,
         "12345678",
         &[first.clone(), message(2)],
@@ -115,12 +126,30 @@ fn sync_batch_rolls_back_messages_and_metadata_on_invalid_message() {
         &skipped,
     )
     .unwrap();
+    // 历史同步只入库，两条消息都应保留首次实时发布权。
+    assert_eq!(row_counts(), (2, 2));
+    let history = messages::history(&root, "private", 23456789, 0, 10, true).unwrap();
+    let rows = history["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("post_type").is_none()));
+    let stored = rows.iter().find(|row| row["message_seq"] == 1).unwrap();
+    let history_id = stored["message_id"].as_i64().unwrap();
+
+    let event = messages::receive(&root, "12345678", &first)
+        .unwrap()
+        .expect("首次实时推送应产生事件");
+    assert_eq!(event["post_type"], "message");
+    assert_eq!(event["message_id"], history_id);
+    assert_eq!(row_counts(), (2, 1));
     assert!(
         messages::receive(&root, "12345678", &first)
             .unwrap()
             .is_none()
     );
-    assert_eq!(messages::recent_with_details(&root, 10).unwrap().1, Some(0));
+    assert_eq!(row_counts(), (2, 1));
+    let (_, unsupported, details) = messages::recent_with_details(&root, 10).unwrap();
+    assert_eq!(unsupported, Some(0));
+    assert_eq!(details, Some(skipped));
 }
 
 #[tokio::test(flavor = "current_thread")]
