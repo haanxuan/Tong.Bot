@@ -31,9 +31,21 @@ pub fn recall(
         )?;
         ("private", if author == owner { recipient } else { author })
     };
-    let mut stmt=conn.prepare("SELECT id,event FROM messages WHERE kind=?1 AND peer=?2 AND json_extract(event,'$.user_id')=?3 AND (CASE WHEN kind='private' THEN COALESCE(json_extract(event,'$.nt_sequence'),json_extract(event,'$.message_seq')) ELSE json_extract(event,'$.message_seq') END)=?4 LIMIT 17").map_err(db_error)?;
+    // 私聊撤回帧给的是 NT 序号，缺失时不能用同号的客户端序号代替。
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,event FROM messages
+             WHERE kind=?1 AND peer=?2 AND json_extract(event,'$.user_id')=?3
+               AND CASE WHEN kind='private' THEN
+                     ?4>0 AND json_extract(event,'$.nt_sequence')=?4
+                     AND json_type(event,'$.nt_sequence')='integer'
+                     AND json_extract(event,'$.self_id')=?5
+                   ELSE json_extract(event,'$.message_seq')=?4 END
+             LIMIT 17",
+        )
+        .map_err(db_error)?;
     let rows = stmt
-        .query_map(params![kind, peer, author, n.sequence], |r| {
+        .query_map(params![kind, peer, author, n.sequence, owner], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(db_error)?;
