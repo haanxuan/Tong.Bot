@@ -92,7 +92,8 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 }
 ```
 
-- `code` 标识首次断开的原因，如 `ACCOUNT_KICKED`（被踢）或 `CONNECTION_CLOSED`（连接断开）。断开时即通知，不等待自动重连耗尽；连续重试失败不重复通知，重新上线后再次断开会再次通知。
+- `code` 标识本次连接首次断开的原因，如 `ACCOUNT_KICKED`（被踢）或 `CONNECTION_CLOSED`（连接断开）。`time` 是断开时的 Unix 秒，与 `lastDisconnect.at`（毫秒）对应，不是排空结束的时间。
+- 先排空本次连接已接收的普通消息，再发布一次 `bot_offline`，不等待重连。排空期间主动停止会阻止重连，但不会撤销已发生的掉线。连续重试失败不重复通知，重新上线后再次断开会再次通知。
 - 首次登录失败、未上线时等待验证、主动停止或退出、仅 OneBot 传输断开均不触发此通知。它不替代 `status.online`，也不重放；需要判断当前状态时用心跳或 `get_status`。
 - `sub_type` 固定为空字符串，以兼容 TRSS 的 `system.offline.` 和 `system.offline`。插件只需监听其中一个，建议使用后者。发送群告警时请使用另一个仍在线且在目标群内的账号。
 

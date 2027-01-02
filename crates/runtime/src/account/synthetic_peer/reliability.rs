@@ -2,8 +2,11 @@ use super::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
 
+mod offline;
+
 struct Harness {
     _dir: tempfile::TempDir,
+    uin: &'static str,
     listener: TcpListener,
     account: Arc<Account>,
     events: broadcast::Receiver<Arc<crate::Event>>,
@@ -13,15 +16,19 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_for(UIN, Events::new()).await
+    }
+
+    async fn start_for(uin: &'static str, events: Events) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".private/account");
-        let session = session_fixture(&root);
+        let session = session_fixture(&root, uin);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut account = Account::new(root, Events::new(), false);
+        let mut account = Account::new(root, events, false);
         Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
-        *account.expected_uin.write().unwrap() = Some(UIN.to_owned());
+        *account.expected_uin.write().unwrap() = Some(uin.to_owned());
         let events = account.events.subscribe();
-        let notices = account.events.onebot_events(UIN);
+        let notices = account.events.onebot_events(uin);
         let (done, result) = oneshot::channel();
         let cancel = CancellationToken::new();
         *account.cancel.lock().await = cancel.clone();
@@ -35,6 +42,7 @@ impl Harness {
         }));
         Self {
             _dir: dir,
+            uin,
             listener,
             account,
             events,
@@ -67,7 +75,7 @@ impl Harness {
                 if command == pending {
                     return (peer, seq);
                 }
-                peer.write_all(&response(command, seq, body, UIN))
+                peer.write_all(&response(command, seq, body, self.uin))
                     .await
                     .unwrap();
             }
@@ -93,9 +101,14 @@ impl Harness {
 
     async fn online(&mut self) -> TcpStream {
         let (mut peer, seq) = self.awaiting(sso::D2_HEARTBEAT).await;
-        peer.write_all(&response(sso::D2_HEARTBEAT, seq, codec::uint(3, 120), UIN))
-            .await
-            .unwrap();
+        peer.write_all(&response(
+            sso::D2_HEARTBEAT,
+            seq,
+            codec::uint(3, 120),
+            self.uin,
+        ))
+        .await
+        .unwrap();
         self.state("online-verified").await;
         peer
     }
@@ -132,6 +145,9 @@ impl Harness {
             let notice = self.notices.try_recv().unwrap();
             assert_eq!(notice["notice_type"], "bot_offline");
             assert_eq!(notice["code"], "ACCOUNT_KICKED");
+            assert_eq!(status.last_disconnect.unwrap().0, "ACCOUNT_KICKED");
+        } else {
+            assert_eq!(status.last_disconnect, None);
         }
         assert!(self.notices.is_empty());
         self.account.stop().await.unwrap();
@@ -240,6 +256,7 @@ async fn first_heartbeat_timeout_reconnects_with_or_without_a_wrong_account_kick
         let _next = timeout(Duration::from_secs(4), h.online()).await.unwrap();
         assert_eq!(h.account.online_generation(), Some(2));
         assert!(h.notices.is_empty());
+        assert_eq!(h.account.status().await.last_disconnect, None);
         h.account.stop().await.unwrap();
         h.result.await.unwrap().unwrap();
     }
@@ -272,6 +289,7 @@ async fn repeated_stable_sessions_each_get_one_notice_and_stop_interrupts_backof
             .await
             .unwrap();
         assert_eq!(cmd, sso::ACK);
+        let before = core::clock_micros().unwrap() / 1000;
         drop(peer);
         let retry = timeout(Duration::from_secs(2), h.state("reconnecting"))
             .await
@@ -281,7 +299,12 @@ async fn repeated_stable_sessions_each_get_one_notice_and_stop_interrupts_backof
         assert!(metrics["onlineSeconds"].is_null());
         assert_eq!(metrics["lastDisconnect"]["code"], retry.data["code"]);
         assert!(metrics["lastDisconnect"]["at"].is_number());
-        assert_eq!(h.notices.try_recv().unwrap()["notice_type"], "bot_offline");
+        let at = metrics["lastDisconnect"]["at"].as_u64().unwrap();
+        assert!((before..=core::clock_micros().unwrap() / 1000).contains(&at));
+        let notice = h.notices.try_recv().unwrap();
+        assert_eq!(notice["notice_type"], "bot_offline");
+        assert_eq!(notice["code"], metrics["lastDisconnect"]["code"]);
+        assert_eq!(notice["time"], at / 1000);
         assert!(h.notices.is_empty());
     }
     timeout(Duration::from_millis(500), h.account.stop())
@@ -350,6 +373,7 @@ async fn disconnect_during_members_after_ack_commits_once_before_reconnect_and_k
 async fn failed_reconnects_exhaust_one_budget_without_repeating_the_notice() {
     let mut h = Harness::start().await;
     drop(timeout(Duration::from_secs(3), h.online()).await.unwrap());
+    let mut first = None;
     for attempt in 1..=reconnect::MAX_RETRIES {
         let retry = timeout(Duration::from_secs(2), h.state("reconnecting"))
             .await
@@ -357,6 +381,10 @@ async fn failed_reconnects_exhaust_one_budget_without_repeating_the_notice() {
         assert_eq!(retry.data["attempt"], attempt);
         assert_eq!(retry.data["maxAttempts"], reconnect::MAX_RETRIES);
         assert_eq!(h.notices.len(), 1);
+        let disconnected = h.account.status().await.last_disconnect.unwrap();
+        assert_eq!(disconnected.0, "CONNECTION_CLOSED");
+        assert!(disconnected.1.is_some());
+        assert_eq!(*first.get_or_insert(disconnected), disconnected);
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::time::resume();
@@ -380,6 +408,7 @@ async fn failed_reconnects_exhaust_one_budget_without_repeating_the_notice() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.code, "CONNECTION_CLOSED");
+    assert_eq!(h.account.status().await.last_disconnect, first);
     assert_eq!(h.notices.try_recv().unwrap()["notice_type"], "bot_offline");
     assert!(h.notices.is_empty());
     h.account.stop().await.unwrap();

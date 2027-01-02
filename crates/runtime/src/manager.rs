@@ -170,6 +170,10 @@ impl Manager {
             .or_insert_with(|| crate::messages::Database::new(&root));
         root
     }
+    #[cfg(test)]
+    pub(crate) async fn attach_test_account(&self, id: uuid::Uuid, account: Arc<Account>) {
+        assert!(self.accounts.lock().await.insert(id, account).is_none());
+    }
     /// Schedule a competing lookup in transport tests without exposing the map.
     #[cfg(feature = "test-util")]
     pub async fn hold_accounts_for_test(&self) -> impl Drop + '_ {

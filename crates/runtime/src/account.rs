@@ -481,7 +481,7 @@ impl Account {
         data["uin"] = json!(self.expected_uin.read().unwrap().clone());
         self.events.publish("account", data);
     }
-    fn publish_offline_notice(&self, uin: &str, code: &'static str) {
+    fn publish_offline_notice(&self, uin: &str, code: &'static str, at: Option<u64>) {
         let reason = match code {
             "ACCOUNT_KICKED" => "QQ 账号被强制下线，请检查手机 QQ 的登录设备",
             "CONNECTION_CLOSED" | "WRITE_FAILED" => "与 QQ 服务器的连接已断开",
@@ -499,7 +499,7 @@ impl Account {
         self.events.publish_onebot(
             uin,
             json!({
-                "time": core::clock_micros().unwrap_or(0) / 1_000_000,
+                "time": at.unwrap_or(0) / 1000,
                 "self_id": uin.parse::<u64>().expect("已验证的 QQ 号"),
                 "post_type": "notice",
                 "notice_type": "bot_offline",
@@ -1195,26 +1195,9 @@ impl Account {
                     &mut retries,
                 )
                 .await;
-            // 记录本次连接是否已验证上线。超时后 online_now() 可能已经为假，
-            // 但仍需通知首次断开；后续未成功上线的重试不会再次触发。
-            let was_online = {
-                let mut s = self.status.lock().unwrap();
-                s.token_ready = false;
-                s.registered = false;
-                s.verified_at = None;
-                std::mem::take(&mut s.online)
-            };
+            // 本代的掉线通知已在排空后处理；此处取消只阻止后续恢复和重连。
             if cancel.is_cancelled() {
                 return Ok(());
-            }
-            if was_online {
-                let code = result
-                    .as_ref()
-                    .err()
-                    .map_or("CONNECTION_CLOSED", |e| e.code);
-                self.status.lock().unwrap().last_disconnect =
-                    Some((code, core::clock_micros().ok().map(|t| t / 1000)));
-                self.publish_offline_notice(&session.uin, code);
             }
             match result {
                 Ok(()) => return Ok(()),
@@ -1643,24 +1626,17 @@ impl Account {
                 }
             }}
         }.await;
+        // 主动停止也会关闭底层连接。只在连接循环退出时判定一次，不能等排空后再判断。
+        let stopping = cancel.is_cancelled();
+        let ended_at = core::clock_micros().ok().map(|t| t / 1000);
         retries.disconnected();
         let ack_full = acks.full();
         drop(acks);
         drop(reconnect_slot);
-        // 先撤下旧连接的业务入口；保留 online 标记给外层唯一的掉线通知。
-        let verified = {
-            let mut status = self.status.lock().unwrap();
-            status.registered = false;
-            status.token_ready = false;
-            status.online
-        };
-        *self.roster_queries.lock().await = None;
-        let _ = self.roster_changes.send(crate::roster::Change::All);
-        *self.packets.lock().await = None;
-        *self.sender.lock().await = None;
+        // 收回读任务的尾帧，区分普通断流和紧邻断流的踢下线。
         let (cause, mut pending) = conn.close_pending().await;
         if let Err(error) = &mut result {
-            if matches!(error.code, "CONNECTION_CLOSED" | "ABORTED") && !cancel.is_cancelled() {
+            if matches!(error.code, "CONNECTION_CLOSED" | "ABORTED") && !stopping {
                 error.code = cause.unwrap_or("CONNECTION_CLOSED");
             }
             if error.code == "PUSH_BACKPRESSURE" && ack_full {
@@ -1687,6 +1663,33 @@ impl Account {
         }
         let may_reconnect =
             |code: &str| reconnect::retryable(code) || crate::remote::recoverable(code);
+        let (verified, offline) = {
+            let mut status = self.status.lock().unwrap();
+            // 心跳过期时 online_now() 可能已为假，原始标记才表示本代曾验证上线。
+            let verified = std::mem::take(&mut status.online);
+            status.registered = false;
+            status.token_ready = false;
+            status.verified_at = None;
+            let offline = (verified && !stopping).then(|| {
+                let mut code = result
+                    .as_ref()
+                    .err()
+                    .map_or("CONNECTION_CLOSED", |e| e.code);
+                if reconnect::retryable(code)
+                    && let Some(terminal) =
+                        pending.iter().find_map(|push| inbox.terminal_code(push))
+                {
+                    code = terminal;
+                }
+                status.last_disconnect = Some((code, ended_at));
+                code
+            });
+            (verified, offline)
+        };
+        *self.roster_queries.lock().await = None;
+        let _ = self.roster_changes.send(crate::roster::Change::All);
+        *self.packets.lock().await = None;
+        *self.sender.lock().await = None;
         if !verified {
             // 超时或断流可能先结束请求。等读任务交还队列及未能入队的完整尾帧后再决定能否重连。
             if let Err(error) = &mut result
@@ -1698,6 +1701,10 @@ impl Account {
             pending.clear();
         }
         let (drained, _) = tokio::join!(inbox.drain(pending, seen), presence.finish());
+        // 本代普通消息先提交并发布，再发唯一一次掉线通知。后续取消和清理错误不改写首次原因。
+        if let Some(code) = offline {
+            self.publish_offline_notice(&s.uin, code, ended_at);
+        }
         if let Err(error) = drained
             && !result.as_ref().is_err_and(|e| {
                 crate::remote::recoverable(e.code) || crate::remote::authorization_denied(e.code)
@@ -2212,7 +2219,7 @@ mod synthetic_peer {
     async fn linux_reused_login_socket_preserves_d2_verification_and_pushes() {
         register_and_push(true).await;
     }
-    fn session_fixture(root: &std::path::Path) -> Session {
+    fn session_fixture(root: &std::path::Path, uin: &str) -> Session {
         let store = Store::acquire(root).unwrap();
         let tickets = HashMap::from([
             ("323".into(), "01".into()),
@@ -2234,7 +2241,7 @@ mod synthetic_peer {
             device_id: "1234567890abcdef1234567890abcdef".into(),
             device_name: "SyntheticPeer".into(),
             sso_app_id: 537403759,
-            uin: UIN.into(),
+            uin: uin.into(),
             authenticated: false,
             registered: false,
             d2: "01".into(),
@@ -2270,7 +2277,7 @@ mod synthetic_peer {
         const CONTROL: &[u8] = b"control-during-slow-buffer-io";
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join(".private/account");
-        let session = session_fixture(&root);
+        let session = session_fixture(&root, UIN);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let events = Events::new();
         let mut messages = events.onebot_events(UIN);
@@ -2470,7 +2477,7 @@ mod synthetic_peer {
     async fn register_and_push(reuse: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join(".private/account");
-        let session = session_fixture(&root);
+        let session = session_fixture(&root, UIN);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let events = Events::new();
         let mut account = Account::with_remote(

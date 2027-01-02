@@ -313,6 +313,14 @@ impl<'a> Inbox<'a> {
         self.account.diagnostics.depth(self.len());
     }
 
+    pub(super) fn terminal_code(&self, push: &crate::transport::Push) -> Option<&'static str> {
+        let p = &push.response;
+        if let Err(error) = sso::require_d2(p, self.owner) {
+            return Some(error.code);
+        }
+        crate::transport::is_kick(&p.command).then_some("ACCOUNT_KICKED")
+    }
+
     pub async fn drain(
         &mut self,
         pending: Vec<crate::transport::Push>,
@@ -326,17 +334,11 @@ impl<'a> Inbox<'a> {
         let mut terminal = Ok(());
         // 仅接收已验证连接中的普通消息。旧连接的控制推送、名单变更、ACK 不重放。
         for push in pending {
+            if let Some(code) = self.terminal_code(&push) {
+                terminal = Err(Error { code });
+                break;
+            }
             let p = push.response;
-            if let Err(error) = sso::require_d2(&p, self.owner) {
-                terminal = Err(error);
-                break;
-            }
-            if crate::transport::is_kick(&p.command) {
-                terminal = Err(Error {
-                    code: "ACCOUNT_KICKED",
-                });
-                break;
-            }
             if p.command != sso::PUSH {
                 continue;
             }
