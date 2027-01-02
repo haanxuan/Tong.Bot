@@ -1078,6 +1078,10 @@ impl Manager {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        // 先全部唤醒，避免前一个账号还在排空时，其余账号又开始拨号。
+        for account in &accounts {
+            account.request_stop().await;
+        }
         let mut first = None;
         for a in accounts {
             if let Err(e) = a.stop().await {

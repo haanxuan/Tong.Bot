@@ -15,12 +15,16 @@ impl Account {
         mut message: Message,
         owner: &str,
     ) -> Message {
-        if message.kind == "group" {
-            self.resolve_group_sender(&mut message).await;
-        } else {
-            self.resolve_private_sender(&mut message, owner).await;
-        }
+        self.enrich_sender(&mut message, owner).await;
         message
+    }
+
+    pub(super) async fn enrich_sender(&self, message: &mut Message, owner: &str) {
+        if message.kind == "group" {
+            self.resolve_group_sender(message).await;
+        } else {
+            self.resolve_private_sender(message, owner).await;
+        }
     }
 
     /// Resolve a real membership role, including the first message after login,

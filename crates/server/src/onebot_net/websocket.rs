@@ -109,7 +109,9 @@ async fn write_frames<M: Frame>(
                 event = async { events.as_mut().unwrap().recv().await }, if events.is_some() => {
                     let event = match event {
                         Ok(event) => event,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(operation="onebot-ws", code="ONEBOT_WS_EVENT_GAP",
+                                account_id=%ep.record.id, skipped);
                             return "ONEBOT_WS_EVENT_GAP";
                         }
                         Err(_) => return DISCONNECTED,
@@ -130,7 +132,11 @@ async fn write_frames<M: Frame>(
         match tokio::time::timeout(deadline, sink.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return DISCONNECTED,
-            Err(_) => return "ONEBOT_WS_WRITE_TIMEOUT",
+            Err(_) => {
+                tracing::warn!(operation="onebot-ws", code="ONEBOT_WS_WRITE_TIMEOUT",
+                    account_id=%ep.record.id, timeout_seconds=deadline.as_secs());
+                return "ONEBOT_WS_WRITE_TIMEOUT";
+            }
         }
     }
 }

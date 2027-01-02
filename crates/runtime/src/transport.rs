@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{Mutex, Semaphore, mpsc, oneshot},
+    sync::{Mutex, Notify, Semaphore, oneshot},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -107,6 +107,7 @@ struct Inner {
     observer: std::sync::Mutex<Option<Observer>>,
     pending: std::sync::Mutex<HashMap<u32, Pending>>,
     stop: CancellationToken,
+    close_code: std::sync::OnceLock<&'static str>,
     last_rx: Mutex<Instant>,
     next: AtomicU32,
     slots: Arc<Semaphore>,
@@ -118,12 +119,102 @@ struct Inner {
     decode_key: std::sync::OnceLock<[u8; 16]>,
     reply_paused: AtomicBool,
 }
+const PUSH_CAPACITY: usize = 32;
+const PUSH_GRACE: Duration = Duration::from_millis(500);
+const PUSH_BYTES: usize = 64 * 1024 * 1024;
+static PUSH_BUDGET: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(PUSH_BYTES)));
+
+pub(crate) struct Push {
+    pub response: Response,
+    // 随原始消息转交给打包阶段，不能在出传输队列时提前释放。
+    pub budget: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+pub(crate) fn is_kick(command: &str) -> bool {
+    matches!(
+        command,
+        "StatusService.KickNT"
+            | "trpc.qq_new_tech.status_svc.StatusService.KickNT"
+            | "StatSvc.ReqMSFOffline"
+            | "MessageSvc.PushForceOffline"
+    )
+}
+
+// 单读任务生产、单账号任务消费。共用同一个容量，优先控制帧不额外开队列。
+#[derive(Default)]
+struct PushQueue {
+    items: std::sync::Mutex<std::collections::VecDeque<Push>>,
+    ready: Notify,
+    space: Notify,
+}
+
+impl PushQueue {
+    async fn enqueue(&self, inner: &Inner, response: Response) -> Result<(), Response> {
+        let charge = (response.body.capacity()
+            + response.reserve.capacity()
+            + response.session_id.capacity()
+            + response.error_message.capacity()
+            + response.error_trailer.capacity())
+        .min(PUSH_BYTES) as u32;
+        let admission = async {
+            while self.items.lock().unwrap().len() == PUSH_CAPACITY {
+                self.space.notified().await;
+            }
+            PUSH_BUDGET.clone().acquire_many_owned(charge).await.ok()
+        };
+        // TCP 共用读流，只允许短暂让出读取权，不能无限等到心跳超时。
+        let admitted = tokio::select! {
+            biased;
+            _ = inner.stop.cancelled() => None,
+            result = timeout(PUSH_GRACE, admission) => result.ok().flatten(),
+        };
+        let Some(bytes) = admitted else {
+            return Err(response);
+        };
+        self.items.lock().unwrap().push_back(Push {
+            response,
+            budget: Some(bytes),
+        });
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    async fn next(&self, messages: bool, acks: bool, stop: &CancellationToken) -> Option<Push> {
+        loop {
+            {
+                let mut items = self.items.lock().unwrap();
+                let index = items
+                    .iter()
+                    .position(|push| match push.response.command.as_str() {
+                        core::sso::PUSH => messages && acks,
+                        "ConfigPushSvc.PushReq" => acks,
+                        _ => true,
+                    });
+                if let Some(index) = index {
+                    // 踢下线是终止屏障，不能跳过之前的消息。交还整段队尾做 D2 校验和排空。
+                    if index != 0 && is_kick(&items[index].response.command) {
+                        return None;
+                    }
+                    let push = items.remove(index);
+                    self.space.notify_one();
+                    return push;
+                }
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return None,
+                _ = self.ready.notified() => {},
+            }
+        }
+    }
+}
+
 pub struct Connection {
     identity: uuid::Uuid,
     inner: Arc<Inner>,
     writer: Mutex<tokio::net::tcp::OwnedWriteHalf>,
-    reader: Option<JoinHandle<()>>,
-    pushes: Mutex<mpsc::Receiver<Response>>,
+    reader: Option<JoinHandle<Option<Response>>>,
+    pushes: Arc<PushQueue>,
 }
 impl Connection {
     pub async fn connect(
@@ -148,7 +239,8 @@ impl Connection {
             delivery: Delivery::NotSent,
         })?;
         let (mut read, write) = stream.into_split();
-        let (tx, pushes) = mpsc::channel(32);
+        let pushes = Arc::new(PushQueue::default());
+        let tx = pushes.clone();
         let stop = cancel.child_token();
         let identity = uuid::Uuid::new_v4();
         let inner = Arc::new(Inner {
@@ -163,6 +255,7 @@ impl Connection {
             observer: std::sync::Mutex::new(None),
             pending: std::sync::Mutex::new(HashMap::new()),
             stop,
+            close_code: std::sync::OnceLock::new(),
             last_rx: Mutex::new(Instant::now()),
             next: AtomicU32::new(1),
             slots: Arc::new(Semaphore::new(64)),
@@ -177,17 +270,29 @@ impl Connection {
         let task_inner = inner.clone();
         let reader = tokio::spawn(async move {
             let mut received_order = 0u64;
+            let mut tail = None;
             let result:core::Result<()> = async {loop {
             let Some(mut capture)=read_frame(&mut read,&task_inner).await? else {break};
             task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(capture.frame.len() as u64,Ordering::Relaxed);
             *task_inner.last_rx.lock().await=Instant::now();
-            let mut response=core::sso::decode(&capture.frame,task_inner.decode_key.get()).map_err(|error|{capture.error(error.code);error})?;
+            let mut response = core::sso::decode(&capture.frame, task_inner.decode_key.get())
+                .inspect_err(|error| capture.error(error.code))?;
             received_order+=1;response.received_order=received_order;capture.decoded(&response);
             drop(capture);
             *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
-            let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|core::sso::sync::PARAMS|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
-            if is_push {tx.try_send(response).map_err(|_|Error{code:"PUSH_BACKPRESSURE"})?;continue}
+            let is_push = is_kick(&response.command) || matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|core::sso::sync::PARAMS|"ConfigPushSvc.PushReq");
+            if is_push {
+                if let Err(response) = tx.enqueue(&task_inner, response).await {
+                    // 已完整解帧，退出时连同队列尾部交还给这一代账号，绝不重放网络操作。
+                    tail = Some(response);
+                    if task_inner.stop.is_cancelled() { break; }
+                    tracing::warn!(operation="push-overload", code="PUSH_BACKPRESSURE", generation,
+                        queued=tx.items.lock().unwrap().len(), available_bytes=PUSH_BUDGET.available_permits());
+                    return Err(Error{code:"PUSH_BACKPRESSURE"});
+                }
+                continue;
+            }
             // A loopback response can arrive after the kernel accepts the write
             // but before the writer resumes to record it. Retain that response
             // until dispatch is proven or the pending exchange is abandoned.
@@ -219,6 +324,9 @@ impl Connection {
             if pause {tokio::select!{_=task_inner.stop.cancelled()=>break,_=task_inner.resume_reader.notified()=>{}}}
         }Ok(())}.await;
             let code = result.err().map_or("ABORTED", |e| e.code);
+            if code != "ABORTED" {
+                let _ = task_inner.close_code.set(code);
+            }
             task_inner.stop.cancel();
             for (_, p) in task_inner.pending.lock().unwrap().drain() {
                 let delivery = if p.written.load(Ordering::SeqCst) {
@@ -233,13 +341,14 @@ impl Connection {
                 code,
                 generation = task_inner.generation
             );
+            tail
         }.in_current_span());
         Ok(Self {
             identity,
             inner,
             writer: Mutex::new(write),
             reader: Some(reader),
-            pushes: Mutex::new(pushes),
+            pushes,
         })
     }
     pub fn sequence(&self) -> Result<u32, RequestError> {
@@ -300,7 +409,12 @@ impl Connection {
         self.inner.last_rx.lock().await.elapsed()
     }
     pub async fn next_push(&self) -> Option<Response> {
-        self.pushes.lock().await.recv().await
+        self.next_buffered(true, true)
+            .await
+            .map(|push| push.response)
+    }
+    pub(crate) async fn next_buffered(&self, messages: bool, acks: bool) -> Option<Push> {
+        self.pushes.next(messages, acks, &self.inner.stop).await
     }
     pub async fn exchange(
         &self,
@@ -518,16 +632,29 @@ impl Connection {
             .as_ref()
             .is_err_and(|e| matches!(e.code, "WRITE_FAILED"))
         {
+            let _ = self.inner.close_code.set("WRITE_FAILED");
             self.inner.stop.cancel();
         }
         result
     }
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        let _ = self.close_pending().await;
+    }
+    pub(crate) async fn close_pending(mut self) -> (Option<&'static str>, Vec<Push>) {
         self.inner.stop.cancel();
         let _ = self.writer.lock().await.shutdown().await;
-        if let Some(task) = self.reader.take() {
-            let _ = task.await;
+        let tail = match self.reader.take() {
+            Some(task) => task.await.ok().flatten(),
+            None => None,
+        };
+        let mut pending: Vec<_> = self.pushes.items.lock().unwrap().drain(..).collect();
+        if let Some(response) = tail {
+            pending.push(Push {
+                response,
+                budget: None,
+            });
         }
+        (self.inner.close_code.get().copied(), pending)
     }
 }
 async fn read_frame(
@@ -641,6 +768,81 @@ mod tests {
             .concat(),
         )
     }
+    #[tokio::test]
+    async fn burst_recovers_but_sustained_overload_keeps_its_cause_and_final_frame() {
+        let burst: Vec<_> = (1..=PUSH_CAPACITY as u32 + 1)
+            .flat_map(|seq| reply(seq, core::sso::PUSH))
+            .collect();
+        for drain in [true, false] {
+            let (conn, mut peer, _) = pair().await;
+            let received = tokio::sync::Notify::new();
+            let received = Arc::new(received);
+            let signal = received.clone();
+            conn.observe(move |p| {
+                if p.sequence == PUSH_CAPACITY as u32 + 1 {
+                    signal.notify_one();
+                }
+            });
+            peer.write_all(&burst).await.unwrap();
+            timeout(Duration::from_secs(2), received.notified())
+                .await
+                .unwrap();
+            if drain {
+                for n in 1..=PUSH_CAPACITY + 1 {
+                    let push = timeout(Duration::from_secs(1), conn.next_push())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(push.sequence as usize, n);
+                }
+                assert!(!conn.cancelled().is_cancelled());
+                conn.close().await;
+            } else {
+                timeout(Duration::from_secs(2), conn.cancelled().cancelled())
+                    .await
+                    .unwrap();
+                let (cause, pending) = conn.close_pending().await;
+                assert_eq!(cause, Some("PUSH_BACKPRESSURE"));
+                assert_eq!(pending.len(), PUSH_CAPACITY + 1);
+                for (index, push) in pending.iter().enumerate() {
+                    assert_eq!(push.response.sequence as usize, index + 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_can_pass_stalled_data_without_reordering_messages_or_losing_kick() {
+        let (conn, mut peer, _) = pair().await;
+        let frames = [
+            reply(1, core::sso::PUSH),
+            reply(2, core::sso::PUSH),
+            reply(3, core::sso::sync::PARAMS),
+            reply(4, "StatusService.KickNT"),
+        ]
+        .concat();
+        peer.write_all(&frames).await.unwrap();
+        let control = timeout(Duration::from_secs(1), conn.next_buffered(false, false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(control.response.sequence, 3);
+        assert!(
+            timeout(Duration::from_secs(1), conn.next_buffered(false, true))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_, pending) = conn.close_pending().await;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|p| p.response.sequence)
+                .collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+    }
+
     async fn pair() -> (Connection, TcpStream, CancellationToken) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cancel = CancellationToken::new();

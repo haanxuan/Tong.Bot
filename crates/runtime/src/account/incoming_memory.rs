@@ -24,11 +24,27 @@ pub(super) async fn hold_io() -> OwnedSemaphorePermit {
 pub(super) struct Raw {
     bytes: Vec<u8>,
     charge: u32,
+    budget: Option<OwnedSemaphorePermit>,
 }
 impl Raw {
     pub fn new(bytes: Vec<u8>, message: &core::message::Message) -> Self {
         let charge = estimate::estimate(message, bytes.len()) as u32;
-        Self { bytes, charge }
+        Self {
+            bytes,
+            charge,
+            budget: None,
+        }
+    }
+    pub fn with_budget(mut self, budget: Option<OwnedSemaphorePermit>) -> Self {
+        self.budget = budget;
+        self
+    }
+    fn unpacked(self) -> Pending {
+        Pending {
+            wire: Wire::Plain(self.bytes),
+            charge: self.charge,
+            _queued: self.budget,
+        }
     }
 }
 
@@ -161,13 +177,13 @@ impl Buffer {
         mut self,
         raw: Raw,
         store: Store,
-        cancel: &CancellationToken,
+        draining: CancellationToken,
     ) -> Result<(Self, Pending)> {
-        // A queued job has not touched the disk and can release its owner
-        // immediately. Once started, await it even if the account is cancelled.
+        // 已开始的文件操作必须等完。尚在排队时改走原始字节路径，既不丢消息，
+        // 也不为即将排空的数据再等压缩或临时文件写入名额。
         let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error { code: "ABORTED" }),
+            _ = draining.cancelled() => return Ok((self, raw.unpacked())),
             permit = IO_JOBS.clone().acquire_owned() => {
                 permit.map_err(|_| Error { code: "MESSAGE_BUFFER_CLOSED" })?
             },
@@ -183,11 +199,13 @@ impl Buffer {
     fn pack(&mut self, raw: Raw, root: &Path) -> Pending {
         let charge = raw.charge;
         let mut wire = Wire::pack(raw.bytes);
-        let queued = QUEUED
+        let mut queued = QUEUED
             .clone()
             .try_acquire_many_owned(wire.retained_bytes().min(u32::MAX as usize) as u32)
             .ok();
         if queued.is_none() && wire.spill(root, &mut self.spool).is_err() {
+            // 落临时文件失败时仍保留传输字节额度，防止多账号同时退化为无限制缓冲。
+            queued = raw.budget;
             // Preserve delivery if the disk is full or unavailable. The existing
             // per-account queue length still bounds retention; don't drop data.
             tracing::warn!(
@@ -216,6 +234,12 @@ impl Pending {
             .map_err(|_| Error {
                 code: "MESSAGE_BUFFER_CLOSED",
             })?;
+        // 小包不再为第二次解码占一个阻塞任务；解压和文件读取仍由全局限流。
+        if let Wire::Plain(bytes) = &self.wire
+            && bytes.len() < 4096
+        {
+            return Ok((core::message::decode(bytes)?, permit));
+        }
         blocking(move || {
             let raw = self.wire.unpack()?;
             drop(self._queued);

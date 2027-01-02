@@ -185,3 +185,35 @@ async fn blocked_session_cancels_its_pending_lookups_on_shutdown() {
     check_other_requests(&ep).await;
     ep.app.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn event_gap_disconnects_only_the_lagging_subscriber() {
+    let (_temp, mut ep) = fixture().await;
+    Arc::make_mut(&mut ep.settings).request_timeout_seconds = 30;
+    let (mut slow, slow_task) = connect(&ep).await;
+    let (mut fast, fast_task) = connect(&ep).await;
+    let mut diagnostics = ep.app.events.subscribe();
+    let owner = ep.app.events.scoped(&ep.record.id.to_string());
+    // 大帧先占住慢端的 1 KiB 写缓冲，快端持续读取，跨过广播环的 128 条容量。
+    fill_writer(&ep);
+    assert_eq!(receive(&mut fast).await["post_type"], "notice");
+    for seq in 0..140 {
+        owner.publish_onebot(&ep.record.uin, json!({"post_type":"notice", "seq":seq}));
+        assert_eq!(receive(&mut fast).await["seq"], seq);
+    }
+    assert_eq!(receive(&mut slow).await["post_type"], "notice");
+    timeout(Duration::from_secs(2), slow_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ep.stats.clients.load(Ordering::Relaxed), 1);
+    assert!(
+        std::iter::from_fn(|| diagnostics.try_recv().ok())
+            .any(|event| event.data["code"] == "ONEBOT_WS_EVENT_GAP")
+    );
+    owner.publish_onebot(&ep.record.uin, json!({"post_type":"notice", "seq":140}));
+    assert_eq!(receive(&mut fast).await["seq"], 140);
+    ep.stop.cancel();
+    fast_task.await.unwrap();
+    ep.app.close().await.unwrap();
+}

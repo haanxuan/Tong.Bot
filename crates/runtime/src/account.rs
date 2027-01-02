@@ -14,9 +14,11 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+mod acks;
 mod group_join;
 #[cfg(test)]
 mod group_sender_tests;
+mod inbox;
 mod incoming;
 mod incoming_memory;
 #[cfg(test)]
@@ -30,6 +32,7 @@ mod mac_tests;
 mod online_devices;
 mod recent;
 mod recent_ids;
+mod reconnect;
 use recent_ids::RecentIds;
 mod saved;
 #[cfg(all(test, not(feature = "synthetic-peer")))]
@@ -467,8 +470,10 @@ impl Account {
     fn publish_offline_notice(&self, uin: &str, code: &'static str) {
         let reason = match code {
             "ACCOUNT_KICKED" => "QQ 账号被强制下线，请检查手机 QQ 的登录设备",
-            "CONNECTION_CLOSED" => "与 QQ 服务器的连接已断开",
-            "CONNECT_TIMEOUT" | "REQUEST_TIMEOUT" => "与 QQ 服务器通信超时",
+            "CONNECTION_CLOSED" | "WRITE_FAILED" => "与 QQ 服务器的连接已断开",
+            "CONNECT_TIMEOUT" | "REQUEST_TIMEOUT" | "FRAME_TIMEOUT" => "与 QQ 服务器通信超时",
+            "PUSH_BACKPRESSURE" => "QQ 推送持续积压，连接已断开",
+            "MESSAGE_ACK_LIMIT" => "QQ 消息确认持续积压，连接已断开",
             "HEARTBEAT_REJECTED" => "QQ 服务器拒绝了账号心跳",
             "SSO_AUTHENTICATION_MISMATCH" | "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => {
                 "登录态验证失败，请重新扫码登录"
@@ -1038,6 +1043,9 @@ impl Account {
             .as_ref()
             .is_some_and(|task| task.id() == id)
     }
+    pub(crate) async fn request_stop(&self) {
+        self.cancel.lock().await.cancel();
+    }
     pub async fn stop(&self) -> Result<()> {
         self.stop_locked(&mut *self.task.lock().await, false).await
     }
@@ -1081,8 +1089,12 @@ impl Account {
                     s.running = false;
                     s.online = false;
                     s.registered = false;
+                    s.token_ready = false;
+                    s.verified_at = None;
                 }
                 *self.sender.lock().await = None;
+                *self.roster_queries.lock().await = None;
+                *self.packets.lock().await = None;
                 *self.qr.lock().await = None;
                 self.state("stopped", code).await;
                 return Err(Error { code });
@@ -1128,7 +1140,7 @@ impl Account {
         saved_unverified: &mut bool,
     ) -> Result<()> {
         let mut seen = RecentIds::default();
-        let mut attempt = 0;
+        let mut retries = reconnect::Retries::default();
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -1154,6 +1166,7 @@ impl Account {
                     initial_signer,
                     initial_connection.take(),
                     saved_unverified,
+                    &mut retries,
                 )
                 .await;
             // 记录本次连接是否已验证上线。超时后 online_now() 可能已经为假，
@@ -1182,32 +1195,29 @@ impl Account {
                     *saved_unverified = false;
                     self.recover_signer(session, store, cancel, initial_signer, e.code)
                         .await?;
-                    attempt = 0;
+                    retries = reconnect::Retries::default();
                 }
-                Err(e)
-                    if attempt < 3
-                        && matches!(
-                            e.code,
-                            "CONNECTION_CLOSED"
-                                | "CONNECT_FAILED"
-                                | "CONNECT_TIMEOUT"
-                                | "REQUEST_TIMEOUT"
-                        ) =>
-                {
+                Err(e) => {
+                    let Some((attempt, delay)) = retries.next(e.code) else {
+                        return Err(Error { code: e.code });
+                    };
                     {
                         let mut status = self.status.lock().unwrap();
                         status.state = "reconnecting".into();
                         status.code = e.code.into();
                         let mut data = json!(*status);
-                        data["attempt"] = json!(attempt + 1);
-                        data["maxAttempts"] = json!(3);
-                        data["retryAfterSeconds"] = json!(1u64 << attempt);
+                        data["attempt"] = json!(attempt);
+                        data["maxAttempts"] = json!(reconnect::MAX_RETRIES);
+                        data["retryAfterSeconds"] = json!(delay.as_secs());
+                        data["retryAfterMs"] = json!(delay.as_millis());
                         self.events.publish("account", data);
                     }
-                    tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1<<attempt))=>{}}
-                    attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(delay) => {},
+                    }
                 }
-                Err(e) => return Err(Error { code: e.code }),
             }
         }
     }
@@ -1221,12 +1231,14 @@ impl Account {
         initial_signer: &mut Option<crate::remote::Context>,
         initial_connection: Option<crate::login::ReadyConnection>,
         saved_unverified: &mut bool,
+        retries: &mut reconnect::Retries,
     ) -> std::result::Result<(), RequestError> {
         let connecting_at = Instant::now();
         let convert = |e: Error| RequestError {
             code: e.code,
             delivery: Delivery::NotSent,
         };
+        let mut reconnect_slot = retries.slot(cancel).await.map_err(convert)?;
         let key: [u8; 16] = hex::decode(&s.d2_key).unwrap().try_into().unwrap();
         let d2 = hex::decode(&s.d2).unwrap();
         let tgt = hex::decode(&s.tgt).unwrap();
@@ -1306,26 +1318,15 @@ impl Account {
         *self.roster_queries.lock().await = Some(roster_tx);
         let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(16);
         *self.packets.lock().await = Some(packet_tx);
-        let mut storing: Option<
-            futures_util::future::BoxFuture<
-                '_,
-                (
-                    Arc<core::message::Message>,
-                    Result<Option<serde_json::Value>>,
-                    Arc<tokio::sync::OwnedSemaphorePermit>,
-                ),
-            >,
-        > = None;
-        let mut packing: Option<
-            futures_util::future::BoxFuture<
-                '_,
-                Result<(incoming_memory::Buffer, incoming_memory::Pending)>,
-            >,
-        > = None;
-        let result=async {
+        let mut acks = acks::Window::default();
+        let mut inbox = inbox::Inbox::new(self, store, &s.uin, generation);
+        let mut rejected_at = None;
+        let mut result=async {
             if reused {self.status.lock().unwrap().transport_heartbeat_count=1;conn.resume_after_reply();}
             else {
-                exchange_alive(&conn, s, started, None, cancel, &mut presence).await?;
+                let alive = exchange_alive(&conn, s, started, None, cancel).await;
+                presence.record(sso::ALIVE, &alive);
+                alive?;
                 self.status.lock().unwrap().transport_heartbeat_count+=1;
             }
             self.state("registering","REGISTER_STARTED").await;
@@ -1358,15 +1359,13 @@ impl Account {
             let token_ready=signer.lock().await.as_ref().is_some_and(|o|o.token_ready());self.status.lock().unwrap().token_ready=token_ready;
             self.status.lock().unwrap().registered=true;self.state("registered-awaiting-heartbeat","REGISTER_OK").await;
             let mut next_d2=Instant::now();let mut trigger=started;let mut tick=tokio::time::interval(Duration::from_secs(5));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut alive = None;
+            let mut heartbeat = None;
+            let mut heartbeat_reply = None;
+            let heartbeat_at = Instant::now();
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
-            let mut acks: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'_,(u32,std::result::Result<(),RequestError>)>>=futures_util::stream::FuturesUnordered::new();
             let mut joins = group_join::Pending::new(self, store, &s.uin, &uid);
-            let mut queued=std::collections::VecDeque::<incoming_memory::Pending>::new();
-            let mut raw_queue=std::collections::VecDeque::<incoming_memory::Raw>::new();
-            let mut buffer=Some(incoming_memory::Buffer::default());
-            let mut admitting: Option<futures_util::future::BoxFuture<'_,Result<(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>> = None;
-            let mut incoming: futures_util::stream::FuturesOrdered<futures_util::future::BoxFuture<'_,(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>=futures_util::stream::FuturesOrdered::new();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
             let (changed_groups, group_changes) = tokio::sync::mpsc::channel(64);
             let roster = crate::roster::serve(channel(), roster_rx, group_changes);
@@ -1374,16 +1373,6 @@ impl Account {
             let packets = crate::business::serve(channel(), packet_rx);
             tokio::pin!(packets);
             loop {
-                // Slow disk work must not stop draining control pushes. The
-                // raw and packed FIFOs share the original 64-message limit.
-                if packing.is_none() && let Some(raw)=raw_queue.pop_front() {
-                    packing=Some(Box::pin(buffer.take().unwrap().enqueue(raw,store.clone(),cancel)));
-                }
-                // Admit the head of each owner's queue only. Later messages
-                // must not hold the shared budget ahead of an earlier waiter.
-                if admitting.is_none() && let Some(message)=queued.pop_front() {
-                    admitting=Some(Box::pin(message.admit()));
-                }
                 // work/packets/roster are polled by this loop and may hold the
                 // signer while awaiting HTTP or a security response. Awaiting
                 // that lock here would stop polling its owner after a push or
@@ -1394,12 +1383,24 @@ impl Account {
                     Some(owner.as_ref().is_some_and(|o|o.token_ready()))
                 } else {None};
                 if let Some(token_ready)=token_ready {self.status.lock().unwrap().token_ready=token_ready;}
-                if Instant::now()>=next_d2 {
-                let (session_id,mode)=metadata.lock().unwrap().snapshot();
-            let heartbeat_at=Instant::now();
-            let heartbeat_seq=if let Some((seq,_))=&recovery {*seq} else {conn.sequence()?};
-                let heartbeat = if mac {sso::mac::heartbeat()} else {sso::heartbeat(trigger)};
-                let heartbeat_result = exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&heartbeat,cancel,heartbeat_seq).await.and_then(|response| {
+                if heartbeat.is_none() && heartbeat_reply.is_none() && Instant::now()>=next_d2 {
+                    let (session_id,mode)=metadata.lock().unwrap().snapshot();
+                    let seq=if let Some((seq,_))=&recovery {*seq} else {conn.sequence()?};
+                    let body = if mac {sso::mac::heartbeat()} else {sso::heartbeat(trigger)};
+                    let ch = channel();
+                    let exchange = Box::pin(async move {
+                        exchange_at(ch.conn,s,ch.key,ch.d2,ch.tgt,ch.uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&body,cancel,seq).await
+                    });
+                    // 首次认证仍是屏障。上线后的心跳和业务写入、ACK 必须共同推进，
+                    // 否则心跳可能等待一个只能由本循环轮询的写锁持有者。
+                    if self.status.lock().unwrap().heartbeat_count == 0 {
+                        heartbeat_reply = Some(exchange.await);
+                    } else {
+                        heartbeat = Some(exchange);
+                    }
+                }
+                if let Some(reply) = heartbeat_reply.take() {
+                let heartbeat_result = reply.and_then(|response| {
                     saved::require_d2(&response, s, *saved_unverified)?;
                     metadata.lock().unwrap().observe(&response, true).map_err(convert)?;
                     let invalid = |error| saved::rejection(error, false);
@@ -1433,7 +1434,13 @@ impl Account {
                     let mut st = self.status.lock().unwrap();
                     if cancel.is_cancelled() { return Ok(()); }
                     if st.heartbeat_count == 0 {
+                        // 直连会话可能尚未绑定实例；只用首次验证通过的身份填空，不覆盖已有绑定。
+                        let mut owner = self.expected_uin.write().unwrap();
+                        check(owner.as_ref().is_none_or(|uin| uin == &s.uin), "SESSION_OWNER_MISMATCH").map_err(convert)?;
                         login_success::record(store, s).map_err(convert)?;
+                        owner.get_or_insert_with(|| s.uin.clone());
+                        retries.verified();
+                        drop(reconnect_slot.take());
                     }
                     st.heartbeat_count += 1;
                     st.heartbeat_interval_seconds = interval;
@@ -1446,7 +1453,19 @@ impl Account {
                 }
                 trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
             }
+            let next_push = conn.next_buffered(!inbox.full(), !acks.full());
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
+                reply=async { heartbeat.as_mut().unwrap().await }, if heartbeat.is_some() => {
+                    heartbeat=None;
+                    heartbeat_reply=Some(reply);
+                },
+                reply=async { alive.as_mut().unwrap().await }, if alive.is_some() => {
+                    alive=None;
+                    presence.record(sso::ALIVE, &reply);
+                    reply?;
+                    self.status.lock().unwrap().transport_heartbeat_count+=1;
+                    tracing::debug!(operation="alive",code="ALIVE_OK",generation);
+                },
                 _=revoked.cancelled()=>return Err(convert(Error{code:"SIGNING_ACCOUNT_REVOKED"})),
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 result=presence.notified(),if work.is_none()=>{
@@ -1456,40 +1475,7 @@ impl Account {
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
                 Some(())=joins.finish_next()=>{},
-                packed=async { packing.as_mut().unwrap().await },if packing.is_some()=>{
-                    packing=None;
-                    let (ready,message)=packed.map_err(convert)?;
-                    buffer=Some(ready);
-                    queued.push_back(message);
-                },
-                message=async { admitting.as_mut().unwrap().await },if admitting.is_some()=>{
-                    admitting=None;
-                    let (message,permit)=message.map_err(convert)?;
-                    let owner=&s.uin;
-                    incoming.push_back(Box::pin(async move {(self.resolve_message_sender(message,owner).await,permit)}));
-                },
-                Some((message,permit))=futures_util::StreamExt::next(&mut incoming),if !incoming.is_empty() && storing.is_none()=>{
-                    if seen.contains(&message.event_id, Instant::now()) { continue; }
-                    let held_store = store.clone();
-                    let root = held_store.root.clone();
-                    let owner = s.uin.clone();
-                    storing = Some(Box::pin(async move {
-                        let permit = Arc::new(permit);
-                        let held_permit = permit.clone();
-                        let message = Arc::new(message);
-                        let copy = message.clone();
-                        let stored = crate::messages::run(root, move |root| {
-                            let _held_store = held_store;
-                            let _held_permit = held_permit;
-                            crate::messages::receive(root, &owner, &copy)
-                        }).await;
-                        (message, stored, permit)
-                    }));
-                },
-                (message, stored, _permit)=async { storing.as_mut().unwrap().await }, if storing.is_some()=>{
-                    storing = None;
-                    self.publish_received(&s.uin,generation,&message,stored,seen).await;
-                },
+                _=inbox.advance(seen), if inbox.len() != 0 => {},
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
                     let recovery_error=result.as_ref().err().filter(|error|crate::remote::recoverable(error.code) || crate::remote::authorization_denied(error.code)).cloned();
@@ -1503,9 +1489,11 @@ impl Account {
                     if job.cancel.is_cancelled(){let _=job.reply.send(Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}));continue}
                     work=Some(Box::pin(crate::business::work(channel(),Some(job))));
                 },
-                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){
-                    exchange_alive(&conn, s, started, Some(&uid), cancel, &mut presence).await?;
-                    self.status.lock().unwrap().transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
+                _=tick.tick()=>{
+                    // 同一轮到期时由 D2 探活，避免短超时的 Alive 抢先关闭连接或覆盖失败原因。
+                    if alive.is_none() && heartbeat.is_none() && Instant::now() < next_d2 && conn.idle().await>Duration::from_secs(10) {
+                        alive=Some(Box::pin(exchange_alive(&conn, s, started, Some(&uid), cancel)));
+                    }
                     self.owner_pushes.reap_idle();
                     seen.expire(Instant::now());
                     let status = self.status().await;
@@ -1521,17 +1509,24 @@ impl Account {
                     }
                     if work.is_none()&&signer.try_lock().is_ok_and(|s|s.as_ref().is_some_and(crate::remote::Context::task_ready)){work=Some(Box::pin(crate::business::work(channel(),None)));}
                 },
-                Some((sequence,ack))=futures_util::StreamExt::next(&mut acks),if !acks.is_empty()=>{
-                    match ack {Ok(())=>self.events.publish("message-status",json!({"state":"push-ack-written","sequence":sequence,"generation":generation})),Err(e)=>return Err(e)}
+                Some(ack)=acks.next()=>{
+                    let sequence=ack?;
+                    self.events.publish("message-status",json!({"state":"push-ack-written","sequence":sequence,"generation":generation}));
                 },
-                push=conn.next_push(),if raw_queue.len()+queued.len()+incoming.len()+usize::from(admitting.is_some())+usize::from(packing.is_some())<64=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
+                push=next_push => {
+                    let push=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;
+                    let p=push.response;
+                    if let Err(error) = sso::require_d2(&p,&s.uin) {
+                        rejected_at = Some(p.received_order);
+                        return Err(convert(error));
+                    }
+                    metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
                     if p.command=="ConfigPushSvc.PushReq"{
                         match sso::config_push::parse(&p.body) {
                             Ok(config)=>{
-                                if acks.len()>=32{return Err(RequestError{code:"MESSAGE_ACK_LIMIT",delivery:Delivery::NotSent})}
                                 let c=&conn;let k=&key;let d=&d2;let t=&tgt;let u=&uid;let (sid,mode)=metadata.lock().unwrap().snapshot();let push_sequence=p.sequence;
                                 let body=config.acknowledgement(push_sequence);let push_reserve=p.reserve.clone();
-                                acks.push(Box::pin(async move {(push_sequence,write_push_response(c,s,k,d,t,u,&sid,started,family,mode,"ConfigPushSvc.PushResp",&body,&push_reserve,cancel).await)}));
+                                acks.push(push_sequence,async move {write_push_response(c,s,k,d,t,u,&sid,started,family,mode,"ConfigPushSvc.PushResp",&body,&push_reserve,cancel).await});
                                 self.events.publish("message-status",json!({"state":"config-push-received","configType":config.kind,"generation":generation}));
                             },
                             Err(error)=>self.events.publish("message-status",json!({"state":"config-push-unapplied","code":error.code,"generation":generation})),
@@ -1555,17 +1550,12 @@ impl Account {
                     if p.command!=sso::PUSH{return Err(RequestError{code:"ACCOUNT_KICKED",delivery:Delivery::Unknown})}
                     let (cookie,raw)=core::message::envelope(&p.body).map_err(convert)?;
                     if let Some(cookie)=cookie {
-                        if acks.len()>=32{return Err(RequestError{code:"MESSAGE_ACK_LIMIT",delivery:Delivery::NotSent})}
                         let c=&conn;let k=&key;let d=&d2;let t=&tgt;let u=&uid;let (sid,mode)=metadata.lock().unwrap().snapshot();let push_sequence=p.sequence;
                         let push_reserve=p.reserve.clone();let body=codec::bytes(1,cookie);
-                        acks.push(Box::pin(async move {(push_sequence,write_push_response(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&body,&push_reserve,cancel).await)}));
+                        acks.push(push_sequence,async move {write_push_response(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&body,&push_reserve,cancel).await});
                     }
                     if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
-                        // Poll lookups alongside the roster service; awaiting one
-                        // in this branch would stop the service answering it.
-                        let raw=incoming_memory::Raw::new(raw,&m);
-                        drop(m);
-                        raw_queue.push_back(raw);
+                        inbox.push(incoming_memory::Raw::new(raw,&m).with_budget(push.budget));
                     },Err(e)=>{
                         let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
                             use crate::core::message::PushNotification;
@@ -1625,24 +1615,72 @@ impl Account {
                 }
             }}
         }.await;
-        // A started spool write owns the store until its blocking job finishes.
-        // A job still waiting for an I/O slot returns ABORTED immediately when
-        // cancelled; it has no disk work to drain or owner lock to retain.
-        if let Some(packing) = packing.take() {
-            let _ = packing.await;
-        }
-        // A started blocking commit cannot be cancelled. Drain it before the
-        // owner releases its store lock or another generation can start.
-        if let Some(storing) = storing.take() {
-            let (message, stored, _permit) = storing.await;
-            self.publish_received(&s.uin, generation, &message, stored, seen)
-                .await;
-        }
+        retries.disconnected();
+        let ack_full = acks.full();
+        drop(acks);
+        drop(reconnect_slot);
+        // 先撤下旧连接的业务入口；保留 online 标记给外层唯一的掉线通知。
+        let verified = {
+            let mut status = self.status.lock().unwrap();
+            status.registered = false;
+            status.token_ready = false;
+            status.online
+        };
         *self.roster_queries.lock().await = None;
         *self.packets.lock().await = None;
         *self.sender.lock().await = None;
-        conn.close().await;
-        presence.finish().await;
+        let (cause, mut pending) = conn.close_pending().await;
+        if let Err(error) = &mut result {
+            if matches!(error.code, "CONNECTION_CLOSED" | "ABORTED") && !cancel.is_cancelled() {
+                error.code = cause.unwrap_or("CONNECTION_CLOSED");
+            }
+            if error.code == "PUSH_BACKPRESSURE" && ack_full {
+                error.code = "MESSAGE_ACK_LIMIT";
+            }
+            if matches!(error.code, "PUSH_BACKPRESSURE" | "MESSAGE_ACK_LIMIT") {
+                tracing::warn!(
+                    operation = "receive-overload",
+                    code = error.code,
+                    generation,
+                    messages = inbox.len(),
+                    pushes = pending.len(),
+                    ack_full
+                );
+            }
+            if let Some(order) = rejected_at {
+                pending.retain(|push| push.response.received_order < order);
+            } else if matches!(
+                error.code,
+                "ACCOUNT_KICKED" | "SSO_AUTHENTICATION_MISMATCH" | "SSO_REJECTED"
+            ) {
+                pending.clear();
+            }
+        }
+        if !verified {
+            // 注册期间的网络关闭也可能与已通过 D2 校验的强制下线同帧到达。
+            if result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.code,
+                    "CONNECTION_CLOSED" | "PUSH_BACKPRESSURE" | "WRITE_FAILED"
+                )
+            }) && pending.iter().any(|push| {
+                crate::transport::is_kick(&push.response.command)
+                    && sso::require_d2(&push.response, &s.uin).is_ok()
+            }) {
+                result = Err(convert(Error {
+                    code: "ACCOUNT_KICKED",
+                }));
+            }
+            pending.clear();
+        }
+        let (drained, _) = tokio::join!(inbox.drain(pending, seen), presence.finish());
+        if let Err(error) = drained
+            && !result.as_ref().is_err_and(|e| {
+                crate::remote::recoverable(e.code) || crate::remote::authorization_denied(e.code)
+            })
+        {
+            result = Err(convert(error));
+        }
         let result = if revoked.is_cancelled() {
             Err(convert(Error {
                 code: "SIGNING_ACCOUNT_REVOKED",
@@ -1670,7 +1708,6 @@ async fn exchange_alive(
     started: u64,
     uid: Option<&str>,
     cancel: &CancellationToken,
-    presence: &mut Presence,
 ) -> std::result::Result<(), RequestError> {
     let sequence = conn.sequence()?;
     let mac = session.profile == core::profile::Profile::Mac.id();
@@ -1684,8 +1721,7 @@ async fn exchange_alive(
         code: error.code,
         delivery: Delivery::NotSent,
     })?;
-    let result = conn
-        .exchange(sequence, sso::ALIVE, wire, Duration::from_secs(3), cancel)
+    conn.exchange(sequence, sso::ALIVE, wire, Duration::from_secs(3), cancel)
         .await
         .and_then(|response| {
             if mac {
@@ -1694,9 +1730,7 @@ async fn exchange_alive(
                 sso::check_alive(&response)
             }
             .map_err(|error| saved::rejection(error, false))
-        });
-    presence.record(sso::ALIVE, &result);
-    result
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1974,6 +2008,7 @@ mod session_tests {
 }
 #[cfg(test)]
 mod synthetic_peer {
+    mod reliability;
     use super::*;
     use crate::core::codec::{Reader, sized32};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2178,7 +2213,7 @@ mod synthetic_peer {
         slow_buffer_io(false).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelling_queued_buffer_io_releases_store_without_an_io_slot() {
+    async fn stopping_drains_queued_messages_and_releases_store_without_an_io_slot() {
         slow_buffer_io(true).await;
     }
     async fn slow_buffer_io(cancel_while_waiting: bool) {
@@ -2317,9 +2352,7 @@ mod synthetic_peer {
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
         if cancel_while_waiting {
-            // The control marker follows all forty messages in wire order, so
-            // intake has already reached packing while every I/O slot is held.
-            // Stop and reacquire the owner before making any slot available.
+            // 控制标记到达时，四十条消息都在等待打包。停止不应依赖压缩线程恢复。
             cancel.cancel();
             tokio::time::timeout(Duration::from_secs(2), running)
                 .await
@@ -2327,8 +2360,18 @@ mod synthetic_peer {
                 .unwrap()
                 .unwrap();
             assert!(!account.status().await.online);
-            assert_eq!(account.status().await.received_messages, 0);
-            let store = Store::acquire(&root).expect("cancelled packing must release its Store");
+            assert_eq!(account.status().await.received_messages, u64::from(COUNT));
+            for sequence in 1..=COUNT {
+                let event = messages.try_recv().unwrap();
+                assert_eq!(event["message_seq"], sequence);
+                let id = event["message_id"].as_i64().unwrap();
+                assert_eq!(
+                    crate::messages::get(&root, id).unwrap()["message_seq"],
+                    sequence
+                );
+            }
+            assert!(messages.is_empty());
+            let store = Store::acquire(&root).expect("排空后必须释放账号目录");
             tokio::time::timeout(Duration::from_secs(2), peer)
                 .await
                 .unwrap()
