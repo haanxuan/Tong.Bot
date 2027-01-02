@@ -17,7 +17,7 @@ pub(super) static TEST_DECODED_BUDGET: tokio::sync::RwLock<()> = tokio::sync::Rw
 
 const CAPACITY: usize = 64;
 const STORE_BACKOFF: Duration = Duration::from_millis(150);
-const STORE_BUDGET: Duration = Duration::from_secs(11);
+pub(super) const STORE_BUDGET: Duration = Duration::from_secs(11);
 const DRAIN_STORE_BUDGET: Duration = Duration::from_secs(12);
 type Admitted = (Message, OwnedSemaphorePermit);
 type Outcome = Result<Option<serde_json::Value>>;

@@ -137,16 +137,81 @@ impl Drop for Lease {
         }
     }
 }
-pub(super) fn open(root: &Path) -> Result<Lease> {
-    // 每次打开（含批次中的下一项、嵌套查询）重新计算，过期仍可无等待写入。
-    let wait = INBOX_DEADLINE
+fn inbox_wait() -> Duration {
+    INBOX_DEADLINE
         .try_with(|deadline| deadline.get().copied())
         .ok()
         .flatten()
         .map_or(BUSY_TIMEOUT, |end| {
             end.saturating_duration_since(tokio::time::Instant::now())
-        });
-    open_with_timeout(root, wait).map_err(ReceiveError::into_error)
+        })
+        .min(BUSY_TIMEOUT)
+}
+
+pub(super) fn open(root: &Path) -> Result<Lease> {
+    // 每次打开（含批次中的下一项、嵌套查询）重新计算，过期仍可无等待写入。
+    open_with_timeout(root, inbox_wait()).map_err(ReceiveError::into_error)
+}
+
+pub(crate) struct MemberStore<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) end: tokio::time::Instant,
+}
+
+impl MemberStore<'_> {
+    fn wait(&self) -> Duration {
+        self.end
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(inbox_wait())
+    }
+
+    // 每次最多等 5 秒；两次完整等待后只可用剩余预算，过期仅允许首次无等待尝试。
+    fn before_write<T>(
+        &self,
+        mut attempt: impl FnMut(Duration) -> ReceiveResult<T>,
+    ) -> ReceiveResult<T> {
+        for i in 0..3 {
+            let wait = self.wait();
+            if i != 0 && wait.is_zero() {
+                break;
+            }
+            match attempt(wait) {
+                Err(ReceiveError::Busy) => continue,
+                result => return result,
+            }
+        }
+        Err(ReceiveError::Busy)
+    }
+
+    fn connect(&self) -> ReceiveResult<Lease> {
+        let mut db = self.before_write(|wait| open_with_timeout(self.root, wait))?;
+        db.restore_timeout = true;
+        Ok(db)
+    }
+
+    pub(crate) fn uin_for(&self, uid: &str) -> Result<Option<u32>> {
+        let db = self.connect().map_err(ReceiveError::into_error)?;
+        self.before_write(|wait| {
+            db.busy_timeout(wait).map_err(db_error)?;
+            uin_for_on(&db, uid).map_err(ReceiveError::before_write)
+        })
+        .map_err(ReceiveError::into_error)
+    }
+
+    pub(super) fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> ReceiveResult<T> {
+        let db = self.connect()?;
+        // 在写入身份或领取通知前先拿写锁。业务和提交都在重试区外，只执行一次。
+        let tx = self.before_write(|wait| {
+            db.busy_timeout(wait).map_err(db_error)?;
+            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                .map_err(ReceiveError::before_write)
+        })?;
+        let value = work(&tx)?;
+        tx.busy_timeout(self.wait()).map_err(db_error)?;
+        tx.commit()
+            .map_err(|e| ReceiveError::Unknown(db_error(e)))?;
+        Ok(value)
+    }
 }
 
 pub(super) fn open_with_timeout(root: &Path, wait: Duration) -> ReceiveResult<Lease> {
@@ -232,6 +297,65 @@ pub async fn run<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_store_only_retries_busy_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = store::private_directory(&tmp.path().join(".private")).unwrap();
+        let db = MemberStore {
+            root: &root,
+            end: tokio::time::Instant::now() + BUSY_TIMEOUT,
+        };
+        for (code, expected) in [
+            (rusqlite::ffi::SQLITE_BUSY, 3),
+            (rusqlite::ffi::SQLITE_LOCKED, 1),
+            (rusqlite::ffi::SQLITE_IOERR, 1),
+            (rusqlite::ffi::SQLITE_CORRUPT, 1),
+        ] {
+            let mut attempts = 0;
+            let result: ReceiveResult<()> = db.before_write(|_| {
+                attempts += 1;
+                let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+                Err(ReceiveError::before_write(error))
+            });
+            assert_eq!(result.unwrap_err().into_error().code, "MESSAGE_INDEX_IO");
+            assert_eq!(attempts, expected);
+        }
+        let path = root.join("messages.sqlite");
+        std::fs::write(&path, [0xff; 256]).unwrap();
+        let result: ReceiveResult<()> = db.write(|_| panic!("损坏的数据库不能开始写入"));
+        assert!(matches!(result, Err(ReceiveError::Failed(_))));
+        assert_eq!(std::fs::read(path).unwrap(), [0xff; 256]);
+    }
+
+    #[test]
+    fn member_store_commit_busy_is_unknown_and_does_not_claim_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private");
+        let _pool = Database::new(&root);
+        let reader = open(&root).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM notifications")
+            .unwrap();
+        let db = MemberStore {
+            root: &root,
+            end: tokio::time::Instant::now() + Duration::from_millis(100),
+        };
+        let claim = |conn: &Connection| unique_notice(conn, "join:42".into(), json!({}));
+        // 读锁不妨碍领取通知，但阻止提交。此时不能交出事件或自动重做。
+        assert!(matches!(db.write(claim), Err(ReceiveError::Unknown(_))));
+        reader.execute_batch("ROLLBACK").unwrap();
+        // 该模拟已确认回滚，解锁后真正重推才可取得一次发布权。
+        assert!(db.write(claim).unwrap().is_some());
+        assert!(db.write(claim).unwrap().is_none());
+        assert_eq!(
+            open(&root)
+                .unwrap()
+                .pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))
+                .unwrap(),
+            5000
+        );
+    }
 
     #[test]
     fn first_open_busy_is_retryable_and_short_wait_does_not_leak() {

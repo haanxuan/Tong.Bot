@@ -11,7 +11,7 @@ mod database;
 mod monitor;
 use database::open;
 pub use database::{Database, reap_idle, run};
-pub(crate) use database::{DrainDeadline, run_inbox};
+pub(crate) use database::{DrainDeadline, MemberStore, run_inbox};
 pub(crate) use monitor::Monitor;
 mod lookups;
 pub use lookups::{observed, resource, uid_for};
@@ -736,12 +736,18 @@ fn save_resource_on(
         params![resource.id, resource.kind, resource.name, resource.md5, serde_json::to_string(&resource).map_err(|_| Error { code: "MEDIA_INDEX_INVALID" })?]).map_err(db_error)?;
     Ok(())
 }
-pub fn remember_identity(root: &Path, uid: &str, uin: u32) -> Result<()> {
+fn check_identity(uid: &str, uin: u32) -> Result<()> {
     crate::core::check(
         uin > 0 && uid.starts_with("u_") && uid.len() <= 128,
         "ONEBOT_ID_UNRESOLVED",
-    )?;
+    )
+}
+pub fn remember_identity(root: &Path, uid: &str, uin: u32) -> Result<()> {
+    check_identity(uid, uin)?;
     let conn = open(root)?;
+    remember_identity_on(&conn, uid, uin)
+}
+fn remember_identity_on(conn: &Connection, uid: &str, uin: u32) -> Result<()> {
     conn.execute(
         "INSERT INTO identities(uid,uin) VALUES(?1,?2) ON CONFLICT(uid) DO NOTHING",
         params![uid, uin],
@@ -947,10 +953,19 @@ pub fn notify(
     n: crate::core::message::Notification,
 ) -> Result<Option<Value>> {
     let conn = open(root)?;
+    notify_on(&conn, owner, own_uid, n)
+}
+
+fn notify_on(
+    conn: &Connection,
+    owner: &str,
+    own_uid: &str,
+    n: crate::core::message::Notification,
+) -> Result<Option<Value>> {
     let owner = owner.parse::<u32>().map_err(|_| Error {
         code: "ONEBOT_ID_UNRESOLVED",
     })?;
-    let resolve = |uid: &str| resolve_notice_user(&conn, owner, own_uid, uid);
+    let resolve = |uid: &str| resolve_notice_user(conn, owner, own_uid, uid);
     let user = resolve(&n.member)?;
     let mut event = json!({"time":n.time,"self_id":owner,"user_id":user,"group_id":n.group,"sub_type":n.subtype});
     if n.kind == "group_request" {
@@ -973,7 +988,25 @@ pub fn notify(
             }
         }
     }
-    unique_notice(&conn, n.identity, event)
+    unique_notice(conn, n.identity, event)
+}
+
+impl MemberStore<'_> {
+    pub(crate) fn remember_identity(&self, uid: &str, uin: u32) -> Result<()> {
+        check_identity(uid, uin)?;
+        self.write(|conn| remember_identity_on(conn, uid, uin))
+            .map_err(ReceiveError::into_error)
+    }
+
+    pub(crate) fn notify(
+        &self,
+        owner: &str,
+        own_uid: &str,
+        n: crate::core::message::Notification,
+    ) -> Result<Option<Value>> {
+        self.write(|conn| notify_on(conn, owner, own_uid, n))
+            .map_err(ReceiveError::into_error)
+    }
 }
 pub fn data(mut event: Value) -> Value {
     if let Some(o) = event.as_object_mut() {
@@ -984,12 +1017,14 @@ pub fn data(mut event: Value) -> Value {
     event
 }
 pub fn uin_for(root: &Path, uid: &str) -> Result<Option<u32>> {
-    open(root)?
-        .query_row("SELECT uin FROM identities WHERE uid=?1", [uid], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(db_error)
+    let conn = open(root)?;
+    uin_for_on(&conn, uid).map_err(db_error)
+}
+fn uin_for_on(conn: &Connection, uid: &str) -> rusqlite::Result<Option<u32>> {
+    conn.query_row("SELECT uin FROM identities WHERE uid=?1", [uid], |r| {
+        r.get(0)
+    })
+    .optional()
 }
 pub fn get(root: &Path, id: i64) -> Result<Value> {
     let conn = open(root)?;

@@ -123,6 +123,56 @@ async fn demotion_ack_under_write_lock() {
     locked(notice(44, 0, content), "notice_type", "group_admin").await;
 }
 
+#[tokio::test]
+async fn demotion_recovers_after_first_lock_wait_in_drain_order() {
+    let _shared = inbox::TEST_DECODED_BUDGET.read().await;
+    timeout(Duration::from_secs(15), async {
+        let mut h = Harness::start().await;
+        let mut peer = h.online().await;
+        let db = lock(&h);
+        let start = Instant::now();
+        let content = [u(1, GROUP.into()), b(4, b(1, b(1, "u_sender")))].concat();
+        for (seq, body) in [(401, notice(44, 0, content)), (402, message())] {
+            peer.write_all(&response(sso::PUSH, seq, body, UIN))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), ack(&mut peer))
+                .await
+                .unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        wait_draining(&h).await;
+        // 只送一次降级，不能靠对端重推掩盖首次等待超时后的丢失。
+        tokio::time::sleep_until(start + Duration::from_secs(6)).await;
+        assert!(h.notices.is_empty());
+        db.execute_batch("ROLLBACK").unwrap();
+        let demotion = h.notices.recv().await.unwrap();
+        assert_eq!(demotion["notice_type"], "group_admin");
+        assert_eq!(demotion["sub_type"], "unset");
+        let message = h.notices.recv().await.unwrap();
+        assert_eq!(message["post_type"], "message");
+        assert_eq!(message["group_id"], demotion["group_id"]);
+        assert_eq!(
+            h.notices.recv().await.unwrap()["notice_type"],
+            "bot_offline"
+        );
+        h.account.stop().await.unwrap();
+        assert!(h.notices.is_empty());
+        while !h.events.is_empty() {
+            let event = h.events.try_recv().unwrap();
+            assert_ne!(event.data["code"], "MESSAGE_INDEX_IO");
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM notifications", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+}
+
 async fn message_after_demotion(disconnect: bool) {
     let mut h = Harness::start().await;
     let mut peer = h.online().await;

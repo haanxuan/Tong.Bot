@@ -681,6 +681,52 @@ impl group_join::Pending<'_> {
     }
 }
 
+async fn answer_join_lookup(rx: &mut tokio::sync::mpsc::Receiver<crate::business::RawJob>) {
+    let job = rx.recv().await.unwrap();
+    assert_eq!(job.command, core::contacts::PROFILE);
+    let body = b(
+        4,
+        b(1, [b(1, "u_new"), b(2, []), u(3, SENDER.into())].concat()),
+    );
+    let frame = synthetic_peer::response(&job.command, 1, body, OWNER);
+    let reply = sso::decode(&frame, Some(&[9; 16])).unwrap();
+    assert!(job.reply.send(Ok(reply)).is_ok());
+}
+
+#[tokio::test]
+async fn group_join_batch_recovers_after_first_lock_wait_without_requery() {
+    timeout(Duration::from_secs(14), async {
+        let (_temp, store, account, mut rx) = join_fixture().await;
+        let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+        for group in [42, 42, 43] {
+            assert!(joins.handle(join_notice(group)).await.unwrap().is_none());
+        }
+        let deadline = crate::messages::DrainDeadline::default();
+        let (batch, ()) = tokio::join!(joins.next_batch(&deadline), answer_join_lookup(&mut rx));
+        let (count, commit) = batch.unwrap();
+        assert_eq!(count, 2);
+        let db = rusqlite::Connection::open(store.root.join("messages.sqlite")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            db.execute_batch("ROLLBACK").unwrap();
+        };
+        let (events, ()) = tokio::join!(commit, release);
+        assert_eq!(events.len(), count);
+        for (event, group) in events.into_iter().zip([42, 43]) {
+            let event = event.unwrap().unwrap();
+            assert_eq!(event["notice_type"], "group_increase");
+            assert_eq!(event["group_id"], group);
+            assert_eq!(event["user_id"], SENDER);
+            assert!(joins.handle(join_notice(group)).await.unwrap().is_none());
+        }
+        assert_eq!(joins.len(), 0);
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn group_join_batch_uses_the_deadline_set_after_lookup() {
     timeout(Duration::from_secs(4), async {
@@ -689,18 +735,8 @@ async fn group_join_batch_uses_the_deadline_set_after_lookup() {
         for group in [42, 43] {
             assert!(joins.handle(join_notice(group)).await.unwrap().is_none());
         }
-        let respond = async {
-            let job = rx.recv().await.unwrap();
-            let body = b(
-                4,
-                b(1, [b(1, "u_new"), b(2, []), u(3, SENDER.into())].concat()),
-            );
-            let frame = synthetic_peer::response(&job.command, 1, body, OWNER);
-            let reply = sso::decode(&frame, Some(&[9; 16])).unwrap();
-            assert!(job.reply.send(Ok(reply)).is_ok());
-        };
         let deadline = crate::messages::DrainDeadline::default();
-        let (batch, ()) = tokio::join!(joins.next_batch(&deadline), respond);
+        let (batch, ()) = tokio::join!(joins.next_batch(&deadline), answer_join_lookup(&mut rx));
         let (count, commit) = batch.unwrap();
         assert_eq!(count, 2);
         // 批次已移交，但等到可执行时锁等待预算已经耗尽。

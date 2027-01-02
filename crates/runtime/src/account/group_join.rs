@@ -1,5 +1,5 @@
 //! 入群成员只带 UID 时，在当前连接内补查 QQ 号，不在收包分支等待业务请求。
-use super::{Account, Store};
+use super::{Account, Store, inbox::STORE_BUDGET};
 use crate::{
     core::{Error, Result, contacts, message::Notification},
     messages,
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 const MAX_PENDING: usize = 64;
@@ -102,17 +102,19 @@ impl<'a> Pending<'a> {
             self.own_uid.to_owned(),
         );
         let draining = deadline.get().is_some();
+        let end = Instant::now() + STORE_BUDGET;
         messages::run_inbox(deadline, store.root.clone(), move |root| {
             let _store = store;
+            let db = messages::MemberStore { root, end };
             if !draining
                 && n.kind == "group_increase"
                 && n.member != own_uid
-                && messages::uin_for(root, &n.member)?.is_none()
+                && db.uin_for(&n.member)?.is_none()
             {
                 return Ok(Prepared::Missing(n, budget));
             }
             let _budget = budget;
-            messages::notify(root, &owner, &own_uid, n).map(Prepared::Done)
+            db.notify(&owner, &own_uid, n).map(Prepared::Done)
         })
         .boxed()
     }
@@ -178,6 +180,8 @@ impl<'a> Pending<'a> {
             self.own_uid.to_owned(),
         );
         let deadline = deadline.clone();
+        // 身份落库和整批通知只分一份等待预算，重试不回到网络补查阶段。
+        let end = Instant::now() + STORE_BUDGET;
         let commit = async move {
             let result = match resolved {
                 Err(error) => Err(error),
@@ -185,13 +189,14 @@ impl<'a> Pending<'a> {
                     messages::run_inbox(deadline, store.root.clone(), move |root| {
                         // 补查本身只读；身份写入与通知共用收件箱的串行提交出口。
                         let _store = store;
+                        let db = messages::MemberStore { root, end };
                         if let Some(uin) = uin {
-                            messages::remember_identity(root, &uid, uin)?;
+                            db.remember_identity(&uid, uin)?;
                         }
                         Ok(batch
                             .notices
                             .into_iter()
-                            .map(|(n, _budget)| messages::notify(root, &owner, &own_uid, n))
+                            .map(|(n, _budget)| db.notify(&owner, &own_uid, n))
                             .collect())
                     })
                     .await
