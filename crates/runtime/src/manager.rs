@@ -197,6 +197,17 @@ impl Manager {
         let account = self.accounts.lock().await.get(&record.id).cloned();
         Some(account?.status().await)
     }
+    /// 只复用现有账号，不创建离线实例或重新读取设备文件。
+    pub async fn active_account(&self, record: &Record) -> Result<Arc<Account>> {
+        self.accounts
+            .lock()
+            .await
+            .get(&record.id)
+            .cloned()
+            .ok_or(Error {
+                code: "ACCOUNT_OFFLINE",
+            })
+    }
     pub async fn roster(
         &self,
         record: &Record,
@@ -204,16 +215,10 @@ impl Manager {
         refresh: bool,
         lookup: Option<u32>,
     ) -> Result<Arc<crate::roster::Snapshot>> {
-        let account = self
-            .accounts
-            .lock()
+        self.active_account(record)
+            .await?
+            .roster(kind, refresh, lookup)
             .await
-            .get(&record.id)
-            .cloned()
-            .ok_or(Error {
-                code: "ACCOUNT_OFFLINE",
-            })?;
-        account.roster(kind, refresh, lookup).await
     }
     pub async fn cached_roster(
         &self,

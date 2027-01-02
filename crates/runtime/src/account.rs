@@ -298,6 +298,7 @@ pub struct Account {
     roster_queries: Mutex<Option<tokio::sync::mpsc::Sender<crate::roster::Query>>>,
     packets: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::RawJob>>>,
     cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    roster_changes: tokio::sync::broadcast::Sender<crate::roster::Change>,
     history_next: Mutex<Instant>,
     recent_generation: Mutex<Option<u64>>,
     online_devices_refresh: Mutex<()>,
@@ -366,6 +367,7 @@ impl Account {
             roster_queries: Mutex::new(None),
             packets: Mutex::new(None),
             cache_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            roster_changes: tokio::sync::broadcast::channel(64).0,
             history_next: Mutex::new(Instant::now()),
             recent_generation: Mutex::new(None),
             online_devices_refresh: Mutex::new(()),
@@ -667,25 +669,28 @@ impl Account {
         tokio::time::sleep_until(*next).await;
         *next = Instant::now() + Duration::from_millis(300);
     }
+    pub fn watch_members(&self, group: u32) -> crate::roster::MemberWatch {
+        crate::roster::MemberWatch::new(group, self.roster_changes.subscribe())
+    }
     pub async fn roster(
         &self,
         kind: crate::roster::Kind,
         refresh: bool,
         lookup: Option<u32>,
     ) -> Result<Arc<crate::roster::Snapshot>> {
-        self.query_roster(kind, refresh, lookup, false).await
+        self.query_roster(kind, refresh, lookup, None).await
     }
     async fn query_roster(
         &self,
         kind: crate::roster::Kind,
         refresh: bool,
         lookup: Option<u32>,
-        recheck_sender: bool,
+        sender: Option<u32>,
     ) -> Result<Arc<crate::roster::Snapshot>> {
         let queries = self.roster_queries.lock().await.clone().ok_or(Error {
             code: "ACCOUNT_OFFLINE",
         })?;
-        check(self.status().await.online, "ACCOUNT_OFFLINE")?;
+        check(self.online_generation().is_some(), "ACCOUNT_OFFLINE")?;
         let (reply, response) = tokio::sync::oneshot::channel();
         queries
             .try_send(crate::roster::Query {
@@ -693,7 +698,8 @@ impl Account {
                 refresh,
                 cache_only: false,
                 lookup,
-                recheck_sender,
+                sender,
+                recheck_sender: sender.is_some() && lookup.is_some(),
                 reply,
             })
             .map_err(|e| Error {
@@ -721,6 +727,7 @@ impl Account {
                 refresh: false,
                 cache_only: true,
                 lookup,
+                sender: None,
                 recheck_sender: false,
                 reply,
             })
@@ -1094,6 +1101,7 @@ impl Account {
                 }
                 *self.sender.lock().await = None;
                 *self.roster_queries.lock().await = None;
+                let _ = self.roster_changes.send(crate::roster::Change::All);
                 *self.packets.lock().await = None;
                 *self.qr.lock().await = None;
                 self.state("stopped", code).await;
@@ -1314,12 +1322,12 @@ impl Account {
             endpoint: self.endpoint.as_ref(),
             device: &device,
         };
-        let (roster_tx, roster_rx) = tokio::sync::mpsc::channel(16);
+        let (roster_tx, roster_rx) = tokio::sync::mpsc::channel(64);
         *self.roster_queries.lock().await = Some(roster_tx);
         let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(16);
         *self.packets.lock().await = Some(packet_tx);
         let mut acks = acks::Window::default();
-        let mut inbox = inbox::Inbox::new(self, store, &s.uin, generation);
+        let mut inbox = inbox::Inbox::new(self, store, &s.uin, &uid, generation);
         let mut rejected_at = None;
         let mut result=async {
             if reused {self.status.lock().unwrap().transport_heartbeat_count=1;conn.resume_after_reply();}
@@ -1365,12 +1373,10 @@ impl Account {
             let heartbeat_at = Instant::now();
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
-            let mut joins = group_join::Pending::new(self, store, &s.uin, &uid);
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
-            let (changed_groups, group_changes) = tokio::sync::mpsc::channel(64);
-            let roster = crate::roster::serve(channel(), roster_rx, group_changes);
+            let roster = crate::roster::serve(channel(), roster_rx, self.roster_changes.subscribe());
             tokio::pin!(roster);
-            let packets = crate::business::serve(channel(), packet_rx);
+            let packets = crate::business::serve(channel(), packet_rx, &self.roster_changes);
             tokio::pin!(packets);
             loop {
                 // work/packets/roster are polled by this loop and may hold the
@@ -1474,7 +1480,6 @@ impl Account {
                 },
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
-                Some(())=joins.finish_next()=>{},
                 _=inbox.advance(seen), if inbox.len() != 0 => {},
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
@@ -1555,7 +1560,7 @@ impl Account {
                         acks.push(push_sequence,async move {write_push_response(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&body,&push_reserve,cancel).await});
                     }
                     if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
-                        inbox.push(incoming_memory::Raw::new(raw,&m).with_budget(push.budget));
+                        inbox.push(incoming_memory::Raw::new(raw,&m,&s.uin).with_budget(push.budget));
                     },Err(e)=>{
                         let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
                             use crate::core::message::PushNotification;
@@ -1572,15 +1577,18 @@ impl Account {
                                 Ok(Some(PushNotification::FriendRequest(request))) =>
                                     crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
                                 Ok(Some(PushNotification::Group(n))) => {
-                                    if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease")
-                                        && changed_groups.try_send(n.group).is_err() {
-                                        // 突发通知超出队列时，宁可清空所有名单也不能漏掉撤权。
-                                        self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                                    if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease") {
+                                        let _ = self.roster_changes.send(crate::roster::Change::Group(n.group));
+                                        inbox.notice(n, push.budget);
+                                        Ok(None)
+                                    } else {
+                                        crate::messages::notify(&store.root, &s.uin, &uid, n)
                                     }
-                                    joins.handle(n)
                                 },
                                 Ok(Some(PushNotification::RosterChanged(operations))) => {
-                                    self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                                    if operations.iter().any(|&op| op != 214) {
+                                        let _ = self.roster_changes.send(crate::roster::Change::Contacts);
+                                    }
                                     self.events.publish("message-status",json!({"state":"roster-cache-invalidated","operations":operations}));
                                     Ok(None)
                                 },
@@ -1588,14 +1596,8 @@ impl Account {
                                     self.events.publish("message-status",json!({"state":"group-app-update"}));Ok(None)
                                 },
                                 Ok(Some(PushNotification::Recall(notices))) => {
-                                    let mut failure=None;
-                                    for notice in notices {
-                                        match crate::messages::recall(&store.root,s.uin.parse().unwrap(),&uid,notice) {
-                                            Ok(Some(event))=>self.events.publish_onebot(&s.uin,event),
-                                            Ok(None)=>{},Err(e)=>failure=Some(e),
-                                        }
-                                    }
-                                    failure.map_or(Ok(None),Err)
+                                    inbox.recall(notices, push.budget);
+                                    Ok(None)
                                 },
                                 Ok(None) => Err(e),
                                 Err(error) => Err(error),
@@ -1627,6 +1629,7 @@ impl Account {
             status.online
         };
         *self.roster_queries.lock().await = None;
+        let _ = self.roster_changes.send(crate::roster::Change::All);
         *self.packets.lock().await = None;
         *self.sender.lock().await = None;
         let (cause, mut pending) = conn.close_pending().await;

@@ -1,7 +1,7 @@
 //! 同一连接的接收流水线。所有 Future 都由账号任务轮询，不派生跨代消费者。
 use super::{incoming_memory::*, *};
-use crate::core::message::Message;
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesOrdered};
+use crate::core::message::{Message, Notification, recall::Recall};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::VecDeque;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -13,6 +13,17 @@ type Stored = (
     Arc<OwnedSemaphorePermit>,
 );
 
+// 所有阶段共用同一个有界窗口。只要占位还在，后面的同会话事件就不能越过它。
+enum Job {
+    Raw(Raw),
+    Packing,
+    Packed(Pending),
+    Running(CancellationToken),
+    Notice(Notification, Option<OwnedSemaphorePermit>),
+    Recall(Vec<Recall>, Option<OwnedSemaphorePermit>),
+}
+type Lookup<'a> = BoxFuture<'a, (Chat, Result<Admitted>)>;
+
 pub(super) struct Inbox<'a> {
     account: &'a Account,
     store: &'a Store,
@@ -22,16 +33,22 @@ pub(super) struct Inbox<'a> {
     lookups: CancellationToken,
     lookup_deadline: Option<Instant>,
     buffer: Option<Buffer>,
-    raw_queue: VecDeque<Raw>,
+    uid: &'a str,
+    joins: group_join::Pending<'a>,
+    queue: VecDeque<(Chat, Job)>,
     packing: Option<BoxFuture<'static, Result<(Buffer, Pending)>>>,
-    queued: VecDeque<Pending>,
-    admitting: Option<BoxFuture<'static, Result<Admitted>>>,
-    incoming: FuturesOrdered<BoxFuture<'a, Admitted>>,
+    incoming: FuturesUnordered<Lookup<'a>>,
     storing: Option<BoxFuture<'static, Stored>>,
 }
 
 impl<'a> Inbox<'a> {
-    pub fn new(account: &'a Account, store: &'a Store, owner: &'a str, generation: u64) -> Self {
+    pub fn new(
+        account: &'a Account,
+        store: &'a Store,
+        owner: &'a str,
+        uid: &'a str,
+        generation: u64,
+    ) -> Self {
         Self {
             account,
             store,
@@ -41,22 +58,17 @@ impl<'a> Inbox<'a> {
             lookups: CancellationToken::new(),
             lookup_deadline: None,
             buffer: Some(Buffer::default()),
-            raw_queue: VecDeque::new(),
+            uid,
+            joins: group_join::Pending::new(account, store, owner, uid),
+            queue: VecDeque::new(),
             packing: None,
-            queued: VecDeque::new(),
-            admitting: None,
-            incoming: FuturesOrdered::new(),
+            incoming: FuturesUnordered::new(),
             storing: None,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.raw_queue.len()
-            + self.queued.len()
-            + self.incoming.len()
-            + usize::from(self.packing.is_some())
-            + usize::from(self.admitting.is_some())
-            + usize::from(self.storing.is_some())
+        self.queue.len() + self.joins.len() + usize::from(self.storing.is_some())
     }
 
     pub fn full(&self) -> bool {
@@ -65,7 +77,43 @@ impl<'a> Inbox<'a> {
 
     pub fn push(&mut self, raw: Raw) {
         debug_assert!(!self.full());
-        self.raw_queue.push_back(raw);
+        self.queue.push_back((raw.chat, Job::Raw(raw)));
+    }
+
+    pub fn notice(&mut self, n: Notification, budget: Option<OwnedSemaphorePermit>) {
+        debug_assert!(!self.full());
+        self.joins.cancel_departed(&n);
+        let chat = Chat::Group(n.group);
+        // 通知前的消息不能借用通知后的权限，尤其不能把新授予的权限倒推给旧消息。
+        for (key, job) in &self.queue {
+            if *key == chat
+                && let Job::Running(cancel) = job
+            {
+                cancel.cancel();
+            }
+        }
+        self.queue.push_back((chat, Job::Notice(n, budget)));
+    }
+
+    pub fn recall(&mut self, notices: Vec<Recall>, budget: Option<OwnedSemaphorePermit>) {
+        debug_assert!(!self.full());
+        // 同一帧的撤回共享已校验的群号；私聊只有一条。
+        let Some(first) = notices.first() else { return };
+        let chat = if let Some(group) = first.group {
+            Chat::Group(group)
+        } else {
+            let peer = if first.author == self.uid {
+                first.recipient.as_deref()
+            } else {
+                Some(first.author.as_str())
+            };
+            Chat::Private(peer.and_then(|uid| {
+                crate::messages::uin_for(&self.store.root, uid)
+                    .ok()
+                    .flatten()
+            }))
+        };
+        self.queue.push_back((chat, Job::Recall(notices, budget)));
     }
 
     fn current(&self) -> bool {
@@ -79,11 +127,114 @@ impl<'a> Inbox<'a> {
         }));
     }
 
+    fn publish_notice(&self, result: Result<Option<serde_json::Value>>) {
+        match result {
+            Ok(Some(event)) => self.account.events.publish_onebot(self.owner, event),
+            Ok(None) => {}
+            Err(error) => self.account.events.publish(
+                "message-status",
+                json!({"state":"message-unsupported","code":error.code}),
+            ),
+        }
+    }
+
+    // 在至多 64 个位置中选择会话队首，不为群号建立常驻队列或任务。
+    fn start_ready(&mut self) -> bool {
+        let Some(index) = self.queue.iter().enumerate().position(|(i, (chat, job))| {
+            matches!(job, Job::Packed(_) | Job::Notice(..) | Job::Recall(..))
+                && !self
+                    .queue
+                    .iter()
+                    .take(i)
+                    .any(|(other, _)| chat.conflicts(*other))
+                && !matches!(chat, Chat::Group(group) if self.joins.pending_for(*group))
+        }) else {
+            return false;
+        };
+        let (chat, job) = self.queue.remove(index).unwrap();
+        if !self.current() {
+            self.failed(Error {
+                code: "SESSION_OWNER_MISMATCH",
+            });
+            return true;
+        }
+        match job {
+            Job::Packed(pending) => {
+                let cancel = self.lookups.child_token();
+                if self
+                    .queue
+                    .iter()
+                    .skip(index)
+                    .any(|(key, job)| *key == chat && matches!(job, Job::Notice(..)))
+                {
+                    cancel.cancel();
+                }
+                self.queue
+                    .insert(index, (chat, Job::Running(cancel.clone())));
+                let (account, owner) = (self.account, self.owner);
+                self.incoming.push(Box::pin(async move {
+                    // 大消息可能独占全局展开预算，等名单时只保留压缩包或临时文件。
+                    let sender = if let (Chat::Group(group), Some(user)) = (chat, pending.sender) {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => None,
+                            info = account.group_sender(group, user) => info,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut result = pending.admit().await;
+                    if let Ok((message, _)) = &mut result
+                        && !cancel.is_cancelled()
+                    {
+                        if let Some(sender) = sender {
+                            sender.apply(message);
+                        } else if matches!(chat, Chat::Private(_)) {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {},
+                                _ = account.enrich_sender(message, owner) => {},
+                            }
+                        }
+                    }
+                    (chat, result)
+                }));
+            }
+            Job::Notice(n, _budget) => {
+                let result = if self.draining.is_cancelled() {
+                    crate::messages::notify(&self.store.root, self.owner, self.uid, n)
+                } else {
+                    self.joins.handle(n)
+                };
+                self.publish_notice(result);
+            }
+            Job::Recall(notices, _budget) => {
+                let owner = self.owner.parse().expect("已验证账号");
+                for n in notices {
+                    self.publish_notice(crate::messages::recall(
+                        &self.store.root,
+                        owner,
+                        self.uid,
+                        n,
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+
     // 每步仅转交所有权。外层 select 取消等待时，任务和消息仍在字段中。
     pub async fn advance(&mut self, seen: &mut RecentIds) {
         if self.packing.is_none()
-            && let Some(raw) = self.raw_queue.pop_front()
+            && let Some((_, job)) = self
+                .queue
+                .iter_mut()
+                .find(|(_, job)| matches!(job, Job::Raw(_)))
         {
+            let Job::Raw(raw) = std::mem::replace(job, Job::Packing) else {
+                unreachable!()
+            };
             let buffer = self.buffer.take().unwrap_or_default();
             self.packing = Some(Box::pin(buffer.enqueue(
                 raw,
@@ -91,13 +242,11 @@ impl<'a> Inbox<'a> {
                 self.draining.clone(),
             )));
         }
-        // 只让队头申请解码预算，避免后面的消息耗尽队头所需的额度。
-        if self.admitting.is_none()
-            && let Some(message) = self.queued.pop_front()
-        {
-            self.admitting = Some(Box::pin(message.admit()));
+        // 提交和发布是同一个串行出口。写库期间也不让撤回先查索引。
+        if self.storing.is_none() && self.start_ready() {
+            return;
         }
-        // 只有满载且队头正在等名单才降级；不延长已开始的等待期限。
+        // 只有满载且没有可提交的消息才降级；不延长已开始的等待期限。
         if self.full()
             && !self.incoming.is_empty()
             && self.storing.is_none()
@@ -109,6 +258,7 @@ impl<'a> Inbox<'a> {
             self.lookup_deadline = None;
         }
         tokio::select! {
+            Some(()) = self.joins.finish_next(), if self.joins.len() != 0 => {},
             _ = async { tokio::time::sleep_until(self.lookup_deadline.unwrap()).await }, if self.lookup_deadline.is_some() => {
                 self.lookups.cancel();
                 self.lookups = CancellationToken::new();
@@ -118,33 +268,22 @@ impl<'a> Inbox<'a> {
             }
             packed = async { self.packing.as_mut().unwrap().await }, if self.packing.is_some() => {
                 self.packing = None;
+                let i = self.queue.iter().position(|(_, job)| matches!(job, Job::Packing)).unwrap();
                 match packed {
                     Ok((buffer, message)) => {
                         self.buffer = Some(buffer);
-                        self.queued.push_back(message);
+                        self.queue[i].1 = Job::Packed(message);
                     }
-                    Err(error) => self.failed(error),
+                    Err(error) => { self.queue.remove(i); self.failed(error); },
                 }
             }
-            admitted = async { self.admitting.as_mut().unwrap().await }, if self.admitting.is_some() => {
-                self.admitting = None;
-                match admitted {
-                    Ok((mut message, permit)) => {
-                        let (account, owner, drain) = (self.account, self.owner, self.lookups.clone());
-                        self.incoming.push_back(Box::pin(async move {
-                            // 查询只借用消息。断线时丢弃查询，绝不借下一代的名单补权限。
-                            tokio::select! {
-                                biased;
-                                _ = drain.cancelled() => {},
-                                _ = account.enrich_sender(&mut message, owner) => {},
-                            }
-                            (message, permit)
-                        }));
-                    }
-                    Err(error) => self.failed(error),
-                }
-            }
-            Some((message, permit)) = self.incoming.next(), if !self.incoming.is_empty() && self.storing.is_none() => {
+            Some((chat, result)) = self.incoming.next(), if !self.incoming.is_empty() && self.storing.is_none() => {
+                let i = self.queue.iter().position(|(key, job)| *key == chat && matches!(job, Job::Running(_))).unwrap();
+                self.queue.remove(i);
+                let (message, permit) = match result {
+                    Ok(admitted) => admitted,
+                    Err(error) => { self.failed(error); return; }
+                };
                 self.lookup_deadline = None;
                 if !self.current() {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
@@ -170,6 +309,8 @@ impl<'a> Inbox<'a> {
     ) -> Result<()> {
         self.draining.cancel();
         self.lookups.cancel();
+        // 已断线，不能再等旧连接的 UID 补查，也不能把它转移到新连接。
+        self.joins = group_join::Pending::new(self.account, self.store, self.owner, self.uid);
         let mut terminal = Ok(());
         // 仅接收已验证连接中的普通消息。旧连接的控制推送、名单变更、ACK 不重放。
         for push in pending {
@@ -197,7 +338,7 @@ impl<'a> Inbox<'a> {
             };
             match core::message::decode(&raw) {
                 Ok(message) => {
-                    let raw = Raw::new(raw, &message).with_budget(push.budget);
+                    let raw = Raw::new(raw, &message, self.owner).with_budget(push.budget);
                     drop(message);
                     while self.full() {
                         self.advance(seen).await;
@@ -253,7 +394,7 @@ mod tests {
         ]
         .concat();
         let message = core::message::decode(&raw).unwrap();
-        Raw::new(raw, &message)
+        Raw::new(raw, &message, OWNER)
     }
 
     #[tokio::test]
@@ -264,7 +405,7 @@ mod tests {
         *account.expected_uin.write().unwrap() = Some(OWNER.into());
         let mut events = account.events.onebot_events(OWNER);
         let store = Store::acquire(&root).unwrap();
-        let mut inbox = Inbox::new(&account, &store, OWNER, 0);
+        let mut inbox = Inbox::new(&account, &store, OWNER, "u_self", 0);
         let mut seen = RecentIds::default();
         inbox.push(private(1));
         while inbox.storing.is_none() {
@@ -306,7 +447,7 @@ mod tests {
             );
         }
         // 即使进程内的近期 ID 不再存在，索引冲突也不重发事件。
-        let mut fresh = Inbox::new(&account, &store, OWNER, 0);
+        let mut fresh = Inbox::new(&account, &store, OWNER, "u_self", 0);
         fresh.push(private(1));
         fresh
             .drain(vec![], &mut RecentIds::default())
@@ -327,7 +468,7 @@ mod tests {
         let events = account.events.onebot_events(OWNER);
         let other = account.events.onebot_events("98765432");
         for (generation, owner) in [(1, OWNER), (2, "98765432")] {
-            let mut old = Inbox::new(&account, &store, owner, generation);
+            let mut old = Inbox::new(&account, &store, owner, "u_self", generation);
             old.push(private(1));
             old.drain(vec![], &mut RecentIds::default()).await.unwrap();
         }
@@ -337,3 +478,7 @@ mod tests {
         assert!(!account.status().await.received_this_generation);
     }
 }
+
+#[cfg(test)]
+#[path = "inbox_tests.rs"]
+mod workloads;

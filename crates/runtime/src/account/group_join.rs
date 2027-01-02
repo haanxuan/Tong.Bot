@@ -59,7 +59,13 @@ impl<'a> Pending<'a> {
         self.lookups.len() + extra.sum::<usize>()
     }
 
-    pub(super) fn handle(&mut self, n: Notification) -> Result<Option<Value>> {
+    pub(super) fn pending_for(&self, group: u32) -> bool {
+        self.waiting
+            .values()
+            .any(|batch| batch.notices.iter().any(|n| n.group == group))
+    }
+
+    pub(super) fn cancel_departed(&mut self, n: &Notification) {
         if n.kind == "group_decrease"
             && let Some(batch) = self.waiting.get_mut(&n.member)
         {
@@ -69,6 +75,10 @@ impl<'a> Pending<'a> {
                 self.waiting.remove(&n.member);
             }
         }
+    }
+
+    pub(super) fn handle(&mut self, n: Notification) -> Result<Option<Value>> {
+        self.cancel_departed(&n);
         if n.kind != "group_increase" || n.member == self.own_uid {
             return messages::notify(&self.store.root, self.owner, self.own_uid, n);
         }

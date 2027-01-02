@@ -723,13 +723,16 @@ pub(super) async fn member_identity(
     group: u32,
     user: u32,
 ) -> Option<MemberIdentity> {
-    let account = manager.account(Some(record.id)).await.ok()?;
-    // This enriches an already-completed send or a supplemental read. Keep
-    // the existing short budget rather than delaying an accepted message.
+    let account = manager.active_account(record).await.ok()?;
+    let watch = account.watch_members(group);
+    // 已发送消息的补充信息只等待两秒，不能延迟已确认的投递。
     let snapshot = tokio::time::timeout(Duration::from_secs(2), account.member_roster(group, user))
         .await
         .ok()?
         .ok()?;
+    if !watch.unchanged() {
+        return None;
+    }
     let Snapshot::Members { members, .. } = snapshot.as_ref() else {
         return None;
     };
@@ -1295,16 +1298,28 @@ async fn execute(
             } else {
                 None
             };
-            let snapshot = manager
-                .roster(record, Kind::Members(group), refresh, user)
-                .await;
+            let account = manager.active_account(record).await;
+            let watch = account.as_ref().ok().map(|a| a.watch_members(group));
+            let snapshot = match &account {
+                Ok(a) => a.roster(Kind::Members(group), refresh, user).await,
+                Err(error) => Err(error.clone()),
+            };
             if let (Err(e), Some(user)) = (&snapshot, user)
                 && !refresh
                 && e.code == "ACCOUNT_OFFLINE"
             {
-                return observed_contact(root, "member", group, user).await;
+                let mut partial = observed_contact(root, "member", group, user).await?;
+                // 旧消息只能证明当时的昵称和名片，不能据此授予当前权限。
+                if let Some(fields) = partial.as_object_mut() {
+                    for key in ["role", "is_admin", "is_owner"] {
+                        fields.remove(key);
+                    }
+                }
+                return Ok(partial);
             }
             let snapshot = snapshot.map_err(from_error)?;
+            let account = account.map_err(from_error)?;
+            let watch = watch.expect("成功的名单读取来自现有账号");
             let Snapshot::Members {
                 members,
                 robot_ranges,
@@ -1317,10 +1332,14 @@ async fn execute(
                     .iter()
                     .find(|m| m.user_id == user)
                     .ok_or_else(|| failed(100, "MEMBER_NOT_IN_ROSTER"))?;
-                let row = member_row(group, m, robot_ranges);
+                let mut row = member_row(group, m, robot_ranges);
+                // 资料和名片请求的超时检查点可能晚于撤权，只在最终校验后加入角色。
+                row.as_object_mut().unwrap().remove("role");
+                let role = m.role;
+                drop(snapshot);
                 let row = profile::with_member_profile(row, group, user, || async {
-                    let snapshot = manager
-                        .roster(record, Kind::Profile(user), refresh, Some(user))
+                    let snapshot = account
+                        .roster(Kind::Profile(user), refresh, Some(user))
                         .await
                         .map_err(from_error)?;
                     let Snapshot::Detail(profile) = &*snapshot else {
@@ -1329,8 +1348,7 @@ async fn execute(
                     Ok(profile.clone())
                 })
                 .await?;
-                profile::with_member_card(row, group, user, || async {
-                    let account = manager.account(Some(record.id)).await.map_err(from_error)?;
+                let mut row = profile::with_member_card(row, group, user, || async {
                     let request =
                         core::contacts::member_card_request(group, user).map_err(from_error)?;
                     let response = account
@@ -1340,10 +1358,18 @@ async fn execute(
                     core::contacts::member_card_response(&response.body, user)
                         .map_err(operations::business_error)
                 })
-                .await
-                .map(profile::member_defaults)
+                .await?;
+                if !watch.unchanged() {
+                    return Err(failed(100, "ROSTER_CHANGED"));
+                }
+                row["role"] = role.into();
+                Ok(profile::member_defaults(row))
             } else {
-                Ok(member_list(group, members, robot_ranges))
+                let rows = member_list(group, members, robot_ranges);
+                if !watch.unchanged() {
+                    return Err(failed(100, "ROSTER_CHANGED"));
+                }
+                Ok(rows)
             }
         }
         Handler::ObservedUser => {

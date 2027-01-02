@@ -6,6 +6,29 @@ use crate::{
 #[cfg(test)]
 use std::path::Path;
 
+pub(super) struct GroupSender {
+    watch: crate::roster::MemberWatch,
+    role: &'static str,
+    nickname: String,
+    card: String,
+    _names: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl GroupSender {
+    pub fn apply(self, message: &mut Message) {
+        if !self.watch.unchanged() {
+            return;
+        }
+        message.sender_role = Some(self.role);
+        if !self.nickname.is_empty() {
+            message.sender_nickname = Some(self.nickname);
+        }
+        if message.sender_name.as_deref().is_none_or(str::is_empty) && !self.card.is_empty() {
+            message.sender_name = Some(self.card);
+        }
+    }
+}
+
 impl Account {
     /// Private pushes may omit the nickname and group pushes only carry the
     /// displayed card. Resolve both before storing or publishing so logs, the
@@ -27,11 +50,16 @@ impl Account {
         }
     }
 
-    /// Resolve a real membership role, including the first message after login,
-    /// expiry or invalidation. The roster worker coalesces concurrent readers;
-    /// its 18-second network budget fits inside this overall 20-second wait.
+    /// 实时消息等待包含排队和补查。名单 API 有自己的期限，合并时互不延长。
     pub async fn member_roster(&self, group: u32, user: u32) -> Result<Arc<Snapshot>> {
-        timeout(Duration::from_secs(20), async {
+        self.member_position(group, user)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    async fn member_position(&self, group: u32, user: u32) -> Result<(Arc<Snapshot>, usize)> {
+        timeout(crate::roster::SENDER_TIMEOUT, async {
+            let mut retries = 0;
             let mut recheck = false;
             loop {
                 let result = self
@@ -39,12 +67,16 @@ impl Account {
                         Kind::Members(group),
                         !self.roster_cache(),
                         recheck.then_some(user),
-                        recheck,
+                        Some(user),
                     )
                     .await;
                 let snapshot = match result {
-                    Err(error) if matches!(error.code, "ROSTER_BUSY" | "ROSTER_CHANGED") => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    Err(error)
+                        if retries < 4
+                            && matches!(error.code, "ROSTER_BUSY" | "ROSTER_CHANGED") =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50 << retries)).await;
+                        retries += 1;
                         continue;
                     }
                     result => result?,
@@ -54,8 +86,8 @@ impl Account {
                         code: "ROSTER_MEMBER_INVALID",
                     });
                 };
-                if members.iter().any(|m| m.user_id == user) {
-                    return Ok(snapshot);
+                if let Some(index) = members.iter().position(|m| m.user_id == user) {
+                    return Ok((snapshot, index));
                 }
                 // 发言可能先于入群通知或名单同步到达。只在缺人时补查一次，
                 // 不对明确的普通成员重试，也不沿用历史管理员权限。
@@ -82,7 +114,15 @@ impl Account {
         let (Some(group), Some(sender)) = (group, sender) else {
             return;
         };
-        let snapshot = match self.member_roster(group, sender).await {
+        message.sender_role = None;
+        if let Some(info) = self.group_sender(group, sender).await {
+            info.apply(message);
+        }
+    }
+
+    pub(super) async fn group_sender(&self, group: u32, sender: u32) -> Option<GroupSender> {
+        let watch = self.watch_members(group);
+        let (snapshot, index) = match self.member_position(group, sender).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::warn!(
@@ -92,22 +132,26 @@ impl Account {
                     code = error.code,
                     "群消息发送者权限补全失败，保留消息但不猜测角色"
                 );
-                return;
+                return None;
             }
         };
         let Snapshot::Members { members, .. } = snapshot.as_ref() else {
-            return;
+            return None;
         };
-        let Some(member) = members.iter().find(|member| member.user_id == sender) else {
-            return;
+        let member = &members[index];
+        let names = incoming_memory::name_budget(member.nickname.len() + member.card.len());
+        let (nickname, card) = if names.is_some() {
+            (member.nickname.clone(), member.card.clone())
+        } else {
+            (String::new(), String::new())
         };
-        message.sender_role = Some(member.role);
-        if !member.nickname.is_empty() {
-            message.sender_nickname = Some(member.nickname.clone());
-        }
-        if message.sender_name.as_deref().is_none_or(str::is_empty) && !member.card.is_empty() {
-            message.sender_name = Some(member.card.clone());
-        }
+        Some(GroupSender {
+            watch,
+            role: member.role,
+            nickname,
+            card,
+            _names: names,
+        })
     }
 
     async fn resolve_private_sender(&self, message: &mut Message, owner: &str) {

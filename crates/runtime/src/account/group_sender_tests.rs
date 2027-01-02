@@ -712,3 +712,103 @@ async fn group_join_retries_missing_uin_without_blocking_acks_and_reuses_identit
     stop.cancel();
     running.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+#[ignore = "手动测量：本地 SSO 对端计数，首轮模拟逐群加载，后两轮模拟消息补全"]
+async fn simulate_network_rosters() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (mut peer, (_temp, account, stop, running)) =
+        tokio::join!(handshake(listener), start_account(address, Events::new()));
+    let _cancel = stop.clone().drop_guard();
+    let mut requests = 0;
+    let mut hits = 0;
+    let mut rows = Vec::new();
+    for id in ADMIN..ADMIN + 100 {
+        rows.extend(b(
+            2,
+            [
+                b(1, [u(4, id.into()), b(2, format!("u_{id}"))].concat()),
+                b(10, "真实昵称"),
+                b(11, b(2, "名单名片")),
+                u(107, 0),
+            ]
+            .concat(),
+        ));
+    }
+    let start = Instant::now();
+    for i in 0..300 {
+        let group = GROUP + i % 100;
+        let query = async {
+            if i < 100 {
+                account
+                    .roster(crate::roster::Kind::Members(group), false, None)
+                    .await
+            } else {
+                account.member_roster(group, ADMIN + 99).await
+            }
+        };
+        tokio::pin!(query);
+        let before = requests;
+        loop {
+            tokio::select! {
+                result = &mut query => { result.unwrap(); break; },
+                (seq, command) = request(&mut peer) => {
+                    let body = match command.as_str() {
+                        core::contacts::MEMBERS => {
+                            requests += 1;
+                            b(4,[u(1,group.into()),rows.clone()].concat())
+                        },
+                        core::contacts::ROBOT_RANGES => robots(),
+                        _ => panic!("非预期请求：{command}"),
+                    };
+                    reply(&mut peer,&command,seq,body).await;
+                }
+            }
+        }
+        hits += usize::from(before == requests);
+    }
+    println!(
+        "访问=300 名单请求={requests} 命中={hits} 总毫秒={}",
+        start.elapsed().as_millis()
+    );
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(peak) = status.lines().find(|s| s.starts_with("VmHWM:"))
+    {
+        println!("测试进程 {peak}");
+    }
+    stop.cancel();
+    running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn initial_list_and_live_senders_share_one_read_and_stop_releases_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (mut peer, (_temp, account, stop, running)) =
+        tokio::join!(handshake(listener), start_account(address, Events::new()));
+    let _cancel = stop.clone().drop_guard();
+    let kind = crate::roster::Kind::Members(GROUP);
+    let weak = timeout(Duration::from_secs(4), async {
+        let senders =
+            futures_util::future::join_all((0..40).map(|_| account.member_roster(GROUP, ADMIN)));
+        let (initial, senders, ()) =
+            tokio::join!(account.roster(kind, false, None), senders, async {
+                let seq = first_member_request(&mut peer).await;
+                reply(&mut peer, core::contacts::MEMBERS, seq, roster(2)).await;
+            });
+        let snapshot = initial.unwrap();
+        for s in senders {
+            assert!(Arc::ptr_eq(&s.unwrap(), &snapshot));
+        }
+        Arc::downgrade(&snapshot)
+    })
+    .await
+    .unwrap();
+    assert!(weak.upgrade().is_some());
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    assert!(weak.upgrade().is_none());
+    assert!(account.cached_roster(kind, None).await.is_none());
+}

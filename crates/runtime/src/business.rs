@@ -516,10 +516,7 @@ pub struct RawJob {
     pub reply: oneshot::Sender<Result<sso::Response, RequestError>>,
     pub(crate) owner_sync: bool,
 }
-/// These read-only requests cannot change a roster. In particular, the
-/// supplemental member-card query must not invalidate the NT member list
-/// that get_group_member_info has just populated. Unknown/write commands
-/// remain conservative, including errors with an uncertain remote outcome.
+/// 只排除已确认不会改变名单的读操作和消息操作。未知写入仍保守失效。
 fn invalidates_roster(command: &str) -> bool {
     !matches!(
         command,
@@ -534,10 +531,56 @@ fn invalidates_roster(command: &str) -> bool {
             | core::history::GROUP
             | core::history::PRIVATE
             | core::history::ROAM
+            | core::message_actions::READ
+            | core::message_actions::GROUP_RECALL
+            | core::message_actions::PRIVATE_RECALL
+            | sso::sync::REQUEST
+            | "OidbSvcTrpcTcp.0xed3_1"
+            | "OidbSvcTrpcTcp.0xf51_1"
+            | "OidbSvcTrpcTcp.0xfe7_4"
+            | "OidbSvcTrpcTcp.0x9164_2"
+            | "HttpConn.0x6ff_501"
     )
 }
 
-pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Receiver<RawJob>) {
+fn affected(command: &str, body: &[u8]) -> crate::roster::Change {
+    use crate::roster::Change;
+    use core::codec::{blob, decode, scalar};
+    let (service, method) = match command {
+        "OidbSvcTrpcTcp.0x1096_1" => (0x1096, 1),
+        "OidbSvcTrpcTcp.0x1097_1" => (0x1097, 1),
+        "OidbSvcTrpcTcp.0x8a0_1" => (0x8a0, 1),
+        "OidbSvcTrpcTcp.0x1253_1" => (0x1253, 1),
+        "OidbSvcTrpcTcp.0x8fc_2" => (0x8fc, 2),
+        "OidbSvcTrpcTcp.0x8fc_3" => (0x8fc, 3),
+        "OidbSvcTrpcTcp.0x89a_0" => (0x89a, 0),
+        "OidbSvcTrpcTcp.0x89a_15" => (0x89a, 15),
+        "OidbSvcTrpcTcp.0x912e_0" => return Change::Contacts,
+        _ => return Change::All,
+    };
+    // 只解析本地已知的 OIDB 格式；命令与包头不一致时不能猜群号。
+    let group = || -> Option<u32> {
+        let frame = decode(body, 16).ok()?;
+        if scalar(&frame, 1).ok()?? != service || scalar(&frame, 2).ok()?? != method {
+            return None;
+        }
+        let payload = decode(blob(&frame, 4).ok()??, 1024).ok()?;
+        u32::try_from(scalar(&payload, 1).ok()??)
+            .ok()
+            .filter(|g| *g != 0)
+    };
+    match group() {
+        Some(g) if service == 0x89a => Change::GroupInfo(g),
+        Some(g) => Change::Group(g),
+        None => Change::All,
+    }
+}
+
+pub(crate) async fn serve(
+    channel: Channel<'_>,
+    mut jobs: tokio::sync::mpsc::Receiver<RawJob>,
+    changes: &tokio::sync::broadcast::Sender<crate::roster::Change>,
+) {
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut pending = FuturesUnordered::new();
     loop {
@@ -550,7 +593,11 @@ pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Rec
                         c.dispatch_inner(&job.command,&job.body,&job.cancel,&id).await
                     } else {c.dispatch(&job.command, &job.body, &job.cancel, &id).await};
                     if invalidates_roster(&job.command) {
-                        c.cache_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let change = affected(&job.command, &job.body);
+                        if matches!(change, crate::roster::Change::All) {
+                            c.cache_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let _ = changes.send(change);
                     }
                     let _=job.reply.send(result);
                 });
@@ -585,6 +632,21 @@ mod tests {
         ] {
             assert!(invalidates_roster(command), "{command}");
         }
+    }
+
+    #[test]
+    fn valid_group_writes_only_affect_the_bound_group() {
+        use crate::roster::Change;
+        let command = "OidbSvcTrpcTcp.0x1096_1";
+        let admin = core::oidb::request(0x1096, 1, &core::codec::uint(1, 42), false);
+        assert!(matches!(affected(command, &admin), Change::Group(42)));
+        assert!(matches!(affected(command, &[]), Change::All));
+        assert!(matches!(
+            affected("OidbSvcTrpcTcp.0x8a0_1", &admin),
+            Change::All
+        ));
+        assert!(!invalidates_roster(core::message_actions::READ));
+        assert!(!invalidates_roster("OidbSvcTrpcTcp.0xed3_1"));
     }
 
     fn response(order: u64, mode: Option<u64>) -> sso::Response {

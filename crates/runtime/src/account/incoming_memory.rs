@@ -21,19 +21,62 @@ pub(super) async fn hold_io() -> OwnedSemaphorePermit {
     IO_JOBS.clone().acquire_many_owned(4).await.unwrap()
 }
 
+/// 在第一次解码时只保留路由，等到会话队首再申请展开预算。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chat {
+    Group(u32),
+    Private(Option<u32>),
+}
+impl Chat {
+    fn of(message: &core::message::Message, owner: &str) -> Self {
+        if message.kind == "group" {
+            return Self::Group(
+                message
+                    .group_uin
+                    .as_deref()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_default(),
+            );
+        }
+        let peer = if message.sender_uin.as_deref() == Some(owner) {
+            message.recipient_uin.as_deref()
+        } else {
+            message.sender_uin.as_deref()
+        };
+        Self::Private(peer.and_then(|v| v.parse().ok()))
+    }
+
+    pub fn conflicts(self, other: Self) -> bool {
+        // 撤回可能只有尚未入库的 UID。此时只在私聊之间建立临时屏障。
+        match (self, other) {
+            (Self::Private(a), Self::Private(b)) => a.is_none() || b.is_none() || a == b,
+            _ => self == other,
+        }
+    }
+}
+
 pub(super) struct Raw {
+    pub chat: Chat,
+    sender: Option<u32>,
     bytes: Vec<u8>,
     charge: u32,
     budget: Option<OwnedSemaphorePermit>,
 }
 impl Raw {
-    pub fn new(bytes: Vec<u8>, message: &core::message::Message) -> Self {
+    pub fn new(bytes: Vec<u8>, message: &core::message::Message, owner: &str) -> Self {
         let charge = estimate::estimate(message, bytes.len()) as u32;
         Self {
+            chat: Chat::of(message, owner),
+            sender: message.sender_uin.as_deref().and_then(|n| n.parse().ok()),
             bytes,
             charge,
             budget: None,
         }
+    }
+    #[cfg(test)]
+    pub fn with_max_charge(mut self) -> Self {
+        self.charge = BUDGET as u32;
+        self
     }
     pub fn with_budget(mut self, budget: Option<OwnedSemaphorePermit>) -> Self {
         self.budget = budget;
@@ -41,6 +84,7 @@ impl Raw {
     }
     fn unpacked(self) -> Pending {
         Pending {
+            sender: self.sender,
             wire: Wire::Plain(self.bytes),
             charge: self.charge,
             _queued: self.budget,
@@ -163,7 +207,16 @@ impl Wire {
     }
 }
 
+/// 补全成功后只保留目标成员，不把整个群的快照带入解码等待队列。
+pub(super) fn name_budget(bytes: usize) -> Option<OwnedSemaphorePermit> {
+    QUEUED
+        .clone()
+        .try_acquire_many_owned(bytes.try_into().ok()?)
+        .ok()
+}
+
 pub(super) struct Pending {
+    pub sender: Option<u32>,
     wire: Wire,
     charge: u32,
     _queued: Option<OwnedSemaphorePermit>,
@@ -214,6 +267,7 @@ impl Buffer {
             );
         }
         Pending {
+            sender: raw.sender,
             wire,
             charge,
             _queued: queued,
@@ -292,7 +346,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut buffer = Buffer::default();
         let message = core::message::decode(&raw).unwrap();
-        let pending = buffer.pack(Raw::new(raw.clone(), &message), root.path());
+        let pending = buffer.pack(Raw::new(raw.clone(), &message, "12345678"), root.path());
         let charge = pending.charge as usize;
         let budget = Arc::new(Semaphore::new(charge));
         let held = budget
@@ -306,7 +360,7 @@ mod tests {
         drop(held);
         assert_eq!(budget.available_permits(), charge);
         let (message, held) = buffer
-            .pack(Raw::new(raw, &message), root.path())
+            .pack(Raw::new(raw, &message, "12345678"), root.path())
             .admit_with(budget.clone())
             .await
             .unwrap();
@@ -315,6 +369,7 @@ mod tests {
         drop(held);
         assert!(
             Pending {
+                sender: None,
                 wire: Wire::Plain(vec![255]),
                 charge: charge as u32,
                 _queued: None

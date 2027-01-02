@@ -116,6 +116,11 @@ pub(super) async fn execute(app: &App, record: &Record, p: &Value) -> Result<Val
     let group = id(p, "group_id")? as u32;
     let refresh = boolean(p, "no_cache", false)?;
     let manager = app.manager.as_ref().unwrap();
+    let watch = manager
+        .active_account(record)
+        .await
+        .ok()
+        .map(|a| a.watch_members(group));
     let result = resolve(
         group,
         manager.roster(record, Kind::GroupDetail(group), refresh, Some(group)),
@@ -124,34 +129,46 @@ pub(super) async fn execute(app: &App, record: &Record, p: &Value) -> Result<Val
     )
     .await;
     match result {
-        Ok(value) => Ok(enrich_owner(
-            value,
-            |uid| async move {
-                if let Some(uid) = uid {
-                    if let Some(snapshot) = manager
-                        .cached_roster(record, Kind::Members(group), None)
-                        .await
-                    {
-                        match owner_from_members(snapshot.as_ref(), Some(&uid)) {
-                            Ok(owner) => return Ok(owner),
-                            Err(error) if error["wording"] != "GROUP_OWNER_UNAVAILABLE" => {
-                                return Err(error);
+        Ok(value) => {
+            let mut value = enrich_owner(
+                value,
+                |uid| async move {
+                    if let Some(uid) = uid {
+                        if let Some(snapshot) = manager
+                            .cached_roster(record, Kind::Members(group), None)
+                            .await
+                        {
+                            match owner_from_members(snapshot.as_ref(), Some(&uid)) {
+                                Ok(owner) => return Ok(owner),
+                                Err(error) if error["wording"] != "GROUP_OWNER_UNAVAILABLE" => {
+                                    return Err(error);
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
+                        operations::uin(app, record, &uid).await
+                    } else {
+                        let snapshot = manager
+                            .roster(record, Kind::Members(group), refresh, None)
+                            .await
+                            .map_err(from_error)?;
+                        owner_from_members(snapshot.as_ref(), None)
                     }
-                    operations::uin(app, record, &uid).await
-                } else {
-                    let snapshot = manager
-                        .roster(record, Kind::Members(group), refresh, None)
-                        .await
-                        .map_err(from_error)?;
-                    owner_from_members(snapshot.as_ref(), None)
+                },
+                Duration::from_secs(3),
+            )
+            .await;
+            // 群资料仍可返回，但补全期间已失效的群主身份不能交给调用方。
+            if !watch.is_some_and(|w| w.unchanged()) {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("owner_uid");
+                    fields.remove("owner_id");
                 }
-            },
-            Duration::from_secs(3),
-        )
-        .await),
+                value["owner_id_available"] = false.into();
+                value["owner_error"] = "ROSTER_CHANGED".into();
+            }
+            Ok(value)
+        }
         Err(error) if !refresh && error["wording"] == "ACCOUNT_OFFLINE" => {
             observed_contact(manager.root_for(record), "group", group, 0).await
         }
