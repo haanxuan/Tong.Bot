@@ -110,7 +110,7 @@ fn robots() -> Vec<u8> {
     )
 }
 
-fn push(sequence: u64, user: u32, uid: &str) -> Vec<u8> {
+pub(super) fn push(sequence: u64, user: u32, uid: &str) -> Vec<u8> {
     let raw = [
         b(
             1,

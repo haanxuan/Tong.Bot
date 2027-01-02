@@ -11,6 +11,7 @@ mod database;
 mod monitor;
 use database::open;
 pub use database::{Database, reap_idle, run};
+pub(crate) use database::{DrainDeadline, run_inbox};
 pub(crate) use monitor::Monitor;
 mod lookups;
 pub use lookups::{observed, resource, uid_for};

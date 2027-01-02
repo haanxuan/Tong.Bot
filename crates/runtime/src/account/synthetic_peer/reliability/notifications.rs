@@ -606,3 +606,136 @@ async fn locked_burst_shares_the_window_and_one_writer() {
     );
     assert!(h.notices.is_empty());
 }
+
+async fn mixed_drain(count: usize, release: bool) {
+    let mut h = Harness::start().await;
+    let mut peer = h.online().await;
+    let db = lock(&h);
+    // 首帧的五条撤回共占一个窗口位置，断线时它的阻塞任务已经启动。
+    let items: Vec<_> = (1..=5)
+        .flat_map(|seq| b(3, [u(1, seq), b(6, "u_sender")].concat()))
+        .collect();
+    let mut frames = vec![
+        notice(
+            0x2dc,
+            17,
+            framed([u(4, GROUP.into()), b(11, items)].concat()),
+        ),
+        notice(
+            44,
+            0,
+            [u(1, GROUP.into()), b(4, b(1, b(1, "u_sender")))].concat(),
+        ),
+    ];
+    frames.extend((1..=count - 5).map(|n| poke(n as u64)));
+    frames.extend([98, 98, 99].map(|seq| group_sender_tests::push(seq, 12345679, "u_sender")));
+    assert_eq!(frames.len(), count);
+    timeout(Duration::from_secs(3), async {
+        // ACK 使用本连接的发送序号；逐帧实收后才发送下一帧。
+        let mut acks = std::collections::HashSet::new();
+        for (i, frame) in frames.into_iter().enumerate() {
+            let seq = 300 + i as u32;
+            peer.write_all(&response(sso::PUSH, seq, frame, UIN))
+                .await
+                .unwrap();
+            let (id, cmd) = request(&mut peer).await;
+            assert_eq!(cmd, sso::ACK);
+            assert!(acks.insert(id));
+            if i == 0 {
+                while h.account._database.running_jobs() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        assert_eq!(acks.len(), count);
+    })
+    .await
+    .unwrap();
+    peer.shutdown().await.unwrap();
+    wait_draining(&h).await;
+    let during = h.account.status().await;
+    let (code, at) = during.last_disconnect.unwrap();
+    assert_eq!(code, "CONNECTION_CLOSED");
+    assert_eq!(h.account.diagnostics(&during)["queueDepth"], count);
+    // 64 条 ACK 诊断加上 68 条失败会超过订阅容量。确认仍全部积压后只订阅排空阶段。
+    let mut draining = h.events.resubscribe();
+    let cancel = h.account.cancel.lock().await.clone();
+    let began = Instant::now();
+    let (stopped, ()) = tokio::join!(h.account.stop(), async {
+        cancel.cancelled().await;
+        if release {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+    });
+    if !release {
+        db.execute_batch("ROLLBACK").unwrap();
+    }
+    stopped.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(17));
+    h.result.await.unwrap().unwrap();
+    let status = h.account.status().await;
+    assert_eq!(status.last_disconnect, during.last_disconnect);
+    assert_eq!((status.generation, status.reconnects), (1, 0));
+    let metrics = h.account.diagnostics(&status);
+    assert_eq!(metrics["queueDepth"], 0);
+    assert_eq!(metrics["messageStoreUnknown"], 0);
+    assert_eq!(metrics["messageStoreFailed"], if release { 0 } else { 3 });
+    let rows: u32 = db
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, if release { 2 } else { 0 });
+    if release {
+        for seq in 1..=5 {
+            let recall = h.notices.try_recv().unwrap();
+            assert_eq!(recall["notice_type"], "group_recall");
+            assert_eq!(recall["message_seq"], seq);
+        }
+        assert_eq!(h.notices.try_recv().unwrap()["notice_type"], "group_admin");
+        for _ in 0..count - 5 {
+            assert_eq!(h.notices.try_recv().unwrap()["sub_type"], "poke");
+        }
+        for seq in [98, 99] {
+            assert_eq!(h.notices.try_recv().unwrap()["message_seq"], seq);
+        }
+    } else {
+        // 失败不占用去重权，三次普通推送及同帧每条撤回都要有错误记录。
+        let mut failures = 0;
+        while !draining.is_empty() {
+            let event = draining.try_recv().unwrap();
+            if event.kind == "message-status" && event.data["code"] == "MESSAGE_INDEX_IO" {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, count + 4);
+        assert_eq!(metrics["messageStoreRetryExhausted"], 3);
+    }
+    let offline = h.notices.try_recv().unwrap();
+    assert_eq!(offline["notice_type"], "bot_offline");
+    assert_eq!(offline["code"], code);
+    assert_eq!(offline["time"], at.unwrap() / 1000);
+    assert!(h.notices.is_empty());
+    assert_eq!(h.account._database.running_jobs(), 0);
+    Store::acquire(&h.account.root).unwrap();
+    eprintln!(
+        "混合排空：实收 ACK={count}，停止={:?}，入库={rows}，掉线=1",
+        began.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn mixed_drain_releases_in_order_without_duplicate_messages() {
+    let _shared = inbox::TEST_DECODED_BUDGET.read().await;
+    for count in [5, 16] {
+        timeout(Duration::from_secs(8), mixed_drain(count, true))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mixed_drain_full_window_cannot_restart_the_lock_budget() {
+    let _shared = inbox::TEST_DECODED_BUDGET.read().await;
+    timeout(Duration::from_secs(26), mixed_drain(64, false))
+        .await
+        .unwrap();
+}

@@ -94,14 +94,15 @@ impl<'a> Pending<'a> {
         &self,
         n: Notification,
         budget: Budget,
-        draining: bool,
+        deadline: messages::DrainDeadline,
     ) -> BoxFuture<'static, Result<Prepared>> {
         let (store, owner, own_uid) = (
             self.store.clone(),
             self.owner.to_owned(),
             self.own_uid.to_owned(),
         );
-        messages::run(store.root.clone(), move |root| {
+        let draining = deadline.get().is_some();
+        messages::run_inbox(deadline, store.root.clone(), move |root| {
             let _store = store;
             if !draining
                 && n.kind == "group_increase"
@@ -161,7 +162,10 @@ impl<'a> Pending<'a> {
     }
 
     // 只在这里移交批次，不在可被外层 select 取消的等待中提交或发布。
-    pub(super) async fn next_batch(&mut self) -> Option<(usize, Commit)> {
+    pub(super) async fn next_batch(
+        &mut self,
+        deadline: &messages::DrainDeadline,
+    ) -> Option<(usize, Commit)> {
         let Ok((uid, resolved)) = self.lookups.next().await? else {
             // 取消后可能已有同一 UID 的新入群，不能移除新批次。
             return Some((0, Box::pin(async { Vec::new() })));
@@ -173,11 +177,12 @@ impl<'a> Pending<'a> {
             self.owner.to_owned(),
             self.own_uid.to_owned(),
         );
+        let deadline = deadline.clone();
         let commit = async move {
             let result = match resolved {
                 Err(error) => Err(error),
                 Ok(uin) => {
-                    messages::run(store.root.clone(), move |root| {
+                    messages::run_inbox(deadline, store.root.clone(), move |root| {
                         // 补查本身只读；身份写入与通知共用收件箱的串行提交出口。
                         let _store = store;
                         if let Some(uin) = uin {

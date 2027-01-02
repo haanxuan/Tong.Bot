@@ -10,6 +10,24 @@ use std::{
 };
 
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// 每代收件箱只设置一次截止时间。在线时就把同一份引用交给阻塞任务，
+// 使断线前已启动的撤回、入群批次也能在下一次借用连接时看到剩余时间。
+pub(crate) type DrainDeadline = Arc<OnceLock<tokio::time::Instant>>;
+tokio::task_local! { static INBOX_DEADLINE: DrainDeadline; }
+
+pub(crate) async fn run_inbox<T: Send + 'static>(
+    deadline: DrainDeadline,
+    root: PathBuf,
+    work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    // 仅在实际执行同步工作时生效，退出后不能影响线程池中的其他账号或任务。
+    run(root, move |root| {
+        INBOX_DEADLINE.sync_scope(deadline, || work(root))
+    })
+    .await
+}
+
 type Pools = Mutex<HashMap<PathBuf, Weak<Pool>>>;
 static POOLS: OnceLock<Pools> = OnceLock::new();
 static IDLE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -120,7 +138,15 @@ impl Drop for Lease {
     }
 }
 pub(super) fn open(root: &Path) -> Result<Lease> {
-    open_with_timeout(root, BUSY_TIMEOUT).map_err(ReceiveError::into_error)
+    // 每次打开（含批次中的下一项、嵌套查询）重新计算，过期仍可无等待写入。
+    let wait = INBOX_DEADLINE
+        .try_with(|deadline| deadline.get().copied())
+        .ok()
+        .flatten()
+        .map_or(BUSY_TIMEOUT, |end| {
+            end.saturating_duration_since(tokio::time::Instant::now())
+        });
+    open_with_timeout(root, wait).map_err(ReceiveError::into_error)
 }
 
 pub(super) fn open_with_timeout(root: &Path, wait: Duration) -> ReceiveResult<Lease> {

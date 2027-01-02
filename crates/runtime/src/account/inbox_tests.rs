@@ -132,7 +132,10 @@ async fn corrupt_index_and_commit_busy_are_not_retried() {
         let events = account.events.onebot_events(OWNER);
         let mut status = account.events.subscribe();
         let mut inbox = Inbox::new(&account, &store, OWNER, "u_self", 0);
-        inbox.drain_deadline = Some(Instant::now() + Duration::from_millis(500));
+        inbox
+            .drain_deadline
+            .set(Instant::now() + Duration::from_millis(500))
+            .unwrap();
         inbox.push(raw(None, 1));
         inbox
             .drain(vec![], &mut RecentIds::default())

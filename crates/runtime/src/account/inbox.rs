@@ -66,7 +66,7 @@ pub(super) struct Inbox<'a> {
     owner: &'a str,
     generation: u64,
     draining: CancellationToken,
-    drain_deadline: Option<Instant>,
+    drain_deadline: messages::DrainDeadline,
     lookups: CancellationToken,
     lookup_deadline: Option<Instant>,
     buffer: Option<Buffer>,
@@ -97,7 +97,7 @@ impl<'a> Inbox<'a> {
             owner,
             generation,
             draining: CancellationToken::new(),
-            drain_deadline: None,
+            drain_deadline: Default::default(),
             lookups: CancellationToken::new(),
             lookup_deadline: None,
             buffer: Some(Buffer::default()),
@@ -263,7 +263,7 @@ impl<'a> Inbox<'a> {
                 }));
             }
             Job::Notice(n, budget) => {
-                let prepared = self.joins.prepare(n, budget, self.draining.is_cancelled());
+                let prepared = self.joins.prepare(n, budget, self.drain_deadline.clone());
                 self.storing = Some(Commit::one(
                     async move { Stored::Membership(prepared.await) },
                 ));
@@ -274,8 +274,9 @@ impl<'a> Inbox<'a> {
                     self.owner.to_owned(),
                     self.uid.to_owned(),
                 );
+                let deadline = self.drain_deadline.clone();
                 self.storing = Some(Commit::one(async move {
-                    let result = messages::run(store.root.clone(), move |root| {
+                    let result = messages::run_inbox(deadline, store.root.clone(), move |root| {
                         let (_store, _budget) = (store, budget);
                         let uin = owner.parse().expect("已验证账号");
                         let single = match event {
@@ -336,7 +337,7 @@ impl<'a> Inbox<'a> {
         tokio::select! {
             // 持续到达的通知不能抢占已完成的普通消息和入群补查。
             Some(index) = std::future::ready(ready), if ready.is_some() => self.start_ready(index),
-            Some((count, commit)) = self.joins.next_batch(), if self.joins.len() != 0 && self.storing.is_none() => {
+            Some((count, commit)) = self.joins.next_batch(&self.drain_deadline), if self.joins.len() != 0 && self.storing.is_none() => {
                 if !self.current() {
                     self.failed(Error { code: "SESSION_OWNER_MISMATCH" });
                 } else if count != 0 {
@@ -422,9 +423,9 @@ impl<'a> Inbox<'a> {
         pending: Vec<crate::transport::Push>,
         seen: &mut RecentIds,
     ) -> Result<()> {
-        // 已在写入的消息有更短的单条预算；后续所有普通消息共用本次排空期限。
+        // 同一代普通消息、通知和已在提交的批次共用排空期限，不重置单条预算。
         self.drain_deadline
-            .get_or_insert_with(|| Instant::now() + DRAIN_STORE_BUDGET);
+            .get_or_init(|| Instant::now() + DRAIN_STORE_BUDGET);
         self.draining.cancel();
         self.lookups.cancel();
         // 已断线，不能再等旧连接的 UID 补查，也不能把它转移到新连接。
@@ -473,7 +474,7 @@ impl<'a> Inbox<'a> {
         let (account, store, owner, generation) =
             (self.account, self.store, self.owner, self.generation);
         let mut deadline = Instant::now() + STORE_BUDGET;
-        if let Some(drain) = self.drain_deadline {
+        if let Some(&drain) = self.drain_deadline.get() {
             deadline = deadline.min(drain);
         }
         Commit::one(async move {

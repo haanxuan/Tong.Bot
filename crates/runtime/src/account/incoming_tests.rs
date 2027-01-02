@@ -670,15 +670,71 @@ impl group_join::Pending<'_> {
         n: core::message::Notification,
     ) -> Result<Option<serde_json::Value>> {
         self.cancel_departed(&n);
-        let prepared = self.prepare(n, None, false).await?;
+        let prepared = self.prepare(n, None, Default::default()).await?;
         self.accept(prepared)
     }
 
     async fn finish_next(&mut self) -> Option<()> {
-        let (_, commit) = self.next_batch().await?;
+        let (_, commit) = self.next_batch(&Default::default()).await?;
         self.publish(commit.await);
         Some(())
     }
+}
+
+#[tokio::test]
+async fn group_join_batch_uses_the_deadline_set_after_lookup() {
+    timeout(Duration::from_secs(4), async {
+        let (_temp, store, account, mut rx) = join_fixture().await;
+        let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+        for group in [42, 43] {
+            assert!(joins.handle(join_notice(group)).await.unwrap().is_none());
+        }
+        let respond = async {
+            let job = rx.recv().await.unwrap();
+            let body = b(
+                4,
+                b(1, [b(1, "u_new"), b(2, []), u(3, SENDER.into())].concat()),
+            );
+            let frame = synthetic_peer::response(&job.command, 1, body, OWNER);
+            let reply = sso::decode(&frame, Some(&[9; 16])).unwrap();
+            assert!(job.reply.send(Ok(reply)).is_ok());
+        };
+        let deadline = crate::messages::DrainDeadline::default();
+        let (batch, ()) = tokio::join!(joins.next_batch(&deadline), respond);
+        let (count, commit) = batch.unwrap();
+        assert_eq!(count, 2);
+        // 批次已移交，但等到可执行时锁等待预算已经耗尽。
+        let db = rusqlite::Connection::open(store.root.join("messages.sqlite")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        deadline.set(Instant::now()).unwrap();
+        let results = timeout(Duration::from_secs(1), commit).await.unwrap();
+        assert_eq!(results.len(), count);
+        for result in results {
+            assert_eq!(result.unwrap_err().code, "MESSAGE_INDEX_IO");
+        }
+        assert_eq!(
+            crate::messages::uin_for(&store.root, "u_new").unwrap(),
+            None
+        );
+        let own_join = || core::message::Notification {
+            member: "u_self".into(),
+            ..join_notice(44)
+        };
+        let locked = joins.prepare(own_join(), None, deadline.clone()).await;
+        assert!(matches!(
+            locked,
+            Err(Error {
+                code: "MESSAGE_INDEX_IO"
+            })
+        ));
+        db.execute_batch("ROLLBACK").unwrap();
+        // 到期只禁止继续等待锁，不禁止新的无等待写入。
+        let ready = joins.prepare(own_join(), None, deadline).await.unwrap();
+        assert_eq!(joins.accept(ready).unwrap().unwrap()["group_id"], 44);
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
