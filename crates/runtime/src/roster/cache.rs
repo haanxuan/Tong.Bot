@@ -84,6 +84,7 @@ struct Entry {
     _budget: OwnedSemaphorePermit,
 }
 pub(super) struct Cache {
+    pub(super) stats: Arc<super::MemberStats>,
     entries: HashMap<Kind, Entry>,
     bytes: usize,
     budget: Arc<Semaphore>,
@@ -96,6 +97,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            stats: Default::default(),
             bytes: 0,
             budget: PROCESS_BUDGET.clone(),
             clock: 0,
@@ -146,8 +148,13 @@ impl Cache {
             return;
         }
         self.cooldowns.retain(|_, (until, _)| *until > now);
-        self.entries.retain(|_, entry| {
+        self.entries.retain(|kind, entry| {
             if entry.expires <= now {
+                if matches!(kind, Kind::Members(_)) {
+                    self.stats
+                        .evictions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.bytes -= entry.bytes;
                 false
             } else {
@@ -163,7 +170,16 @@ impl Cache {
     }
     pub fn get(&mut self, kind: &Kind, now: Instant) -> Option<&Arc<Snapshot>> {
         self.expire(now);
-        let entry = self.entries.get_mut(kind)?;
+        let entry = self.entries.get_mut(kind);
+        if matches!(kind, Kind::Members(_)) {
+            let counter = if entry.is_some() {
+                &self.stats.hits
+            } else {
+                &self.stats.misses
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let entry = entry?;
         self.clock += 1;
         entry.used = self.clock;
         entry.reused = true;
@@ -232,6 +248,11 @@ impl Cache {
                 count -= 1;
             } else {
                 other_bytes -= size;
+            }
+            if matches!(old, Kind::Members(_)) {
+                self.stats
+                    .evictions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.remove(&old);
         }
@@ -312,6 +333,10 @@ mod tests {
             );
         }
         cache.expire(now + TTL);
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(cache.stats.hits.load(Relaxed) > 0);
+        assert!(cache.stats.misses.load(Relaxed) > 0);
+        assert!(cache.stats.evictions.load(Relaxed) > MAX_GROUPS as u64);
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
     }

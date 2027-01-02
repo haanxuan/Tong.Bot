@@ -15,6 +15,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 mod acks;
+mod diagnostics;
 mod group_join;
 #[cfg(test)]
 mod group_sender_tests;
@@ -210,6 +211,12 @@ pub struct Status {
     pub verified_at: Option<u64>,
     pub received_messages: u64,
     #[serde(skip)]
+    pub online_since: Option<Instant>,
+    #[serde(skip)]
+    pub reconnects: u64,
+    #[serde(skip)]
+    pub last_disconnect: Option<(&'static str, Option<u64>)>,
+    #[serde(skip)]
     pub received_this_generation: bool,
     #[serde(skip)]
     pub online_devices: Option<Vec<core::message::OnlineDevice>>,
@@ -233,6 +240,9 @@ impl Default for Status {
             heartbeat_interval_seconds: 120,
             verified_at: None,
             received_messages: 0,
+            online_since: None,
+            reconnects: 0,
+            last_disconnect: None,
             received_this_generation: false,
             online_devices: None,
             login_nickname: None,
@@ -272,6 +282,7 @@ impl StartMode {
 }
 pub struct Account {
     _database: crate::messages::Database,
+    diagnostics: diagnostics::Counters,
     storage_owner: std::sync::Mutex<Option<Store>>,
     profile: core::profile::Profile,
     owner_pushes: crate::lazy_broadcast::LazyBroadcast<(u64, OwnerPush)>,
@@ -335,6 +346,7 @@ impl Account {
         let packet_debug = crate::packet_debug::Recorder::new(root.clone());
         Arc::new(Self {
             _database: crate::messages::Database::new(&root),
+            diagnostics: Default::default(),
             storage_owner: Default::default(),
             profile: core::profile::Profile::Linux,
             owner_pushes: crate::lazy_broadcast::LazyBroadcast::new(128),
@@ -1149,6 +1161,7 @@ impl Account {
     ) -> Result<()> {
         let mut seen = RecentIds::default();
         let mut retries = reconnect::Retries::default();
+        let mut retry = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -1156,6 +1169,11 @@ impl Account {
             {
                 let mut s = self.status.lock().unwrap();
                 s.generation += 1;
+                if retry {
+                    s.reconnects += 1;
+                }
+                retry = true;
+                s.online_since = None;
                 s.received_this_generation = false;
                 s.online_devices = None;
                 s.login_nickname = session.login_nickname();
@@ -1194,6 +1212,8 @@ impl Account {
                     .as_ref()
                     .err()
                     .map_or("CONNECTION_CLOSED", |e| e.code);
+                self.status.lock().unwrap().last_disconnect =
+                    Some((code, core::clock_micros().ok().map(|t| t / 1000)));
                 self.publish_offline_notice(&session.uin, code);
             }
             match result {
@@ -1374,7 +1394,7 @@ impl Account {
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
-            let roster = crate::roster::serve(channel(), roster_rx, self.roster_changes.subscribe());
+            let roster = crate::roster::serve(channel(), roster_rx, self.roster_changes.subscribe(), &self.diagnostics.members);
             tokio::pin!(roster);
             let packets = crate::business::serve(channel(), packet_rx, &self.roster_changes);
             tokio::pin!(packets);
@@ -1446,6 +1466,7 @@ impl Account {
                         login_success::record(store, s).map_err(convert)?;
                         owner.get_or_insert_with(|| s.uin.clone());
                         retries.verified();
+                        st.online_since = Some(Instant::now());
                         drop(reconnect_slot.take());
                     }
                     st.heartbeat_count += 1;

@@ -250,6 +250,22 @@ describe('global reverse WS scope', () => {
     expect(screen.getByRole('heading', { name: '账号二入口' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /全部类型/ })).toHaveTextContent('3');
   });
+  it('全局汇总和账号投递统计分别展示，旧接口的占位零不是实测值', async () => {
+    const user = userEvent.setup();
+    const status = globalSummary({ statsAvailable: true, sent: 27, failures: 2, lost: 12, lagEvents: 1 });
+    Object.assign(status.accounts![0], { statsAvailable: true, sent: 17, failures: 0, lost: 0, lagEvents: 0 });
+    Object.assign(status.accounts![1], { statsAvailable: true, sent: 10, failures: 2, lost: 12, lagEvents: 1 });
+    vi.spyOn(api, 'connections').mockResolvedValue([globalView({ enabled: true, status }), view({ kind: 'forward_ws', status: { sent: 0, lost: 0, failures: 0 } })]);
+    render(<Connections instances={instances} />);
+    expect(await screen.findByText('27 / 2 / 12')).toBeInTheDocument();
+    expect(screen.getByText('投递：17 / 0 / 0')).toBeInTheDocument();
+    expect(screen.getByText('暂无数据')).toBeInTheDocument();
+    expect(screen.queryByText('0 / 0 / 0')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /账号一/ }));
+    expect(screen.getByText('17 / 0 / 0')).toBeInTheDocument();
+    expect(screen.queryByText('27 / 2 / 12')).not.toBeInTheDocument();
+    expect(api.connections).toHaveBeenCalledOnce();
+  });
   it('labels global rows, lists per-account states and prefers the selected account status', async () => {
     const user = userEvent.setup();
     vi.spyOn(api, 'connections').mockResolvedValue([globalView()]);

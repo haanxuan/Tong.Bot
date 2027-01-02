@@ -1,6 +1,7 @@
 import { Activity, Cable, ShieldCheck, Users, Plus, TerminalSquare } from 'lucide-react';
 import { statusError } from './api';
 import { stateName } from './display';
+import { qqState } from './Diagnostics';
 import { SignHealth } from './Health';
 import { nodeAvailable } from './nodeStatus';
 import { pageLink } from './navigation';
@@ -44,10 +45,18 @@ export function Overview({ instances, connections, sign, signError, live, accoun
     </div>
     <div className="overview-grid">
       <section className="panel overview-accounts"><div className="panel-title"><h2>账号状态</h2><a href="#accounts">全部账号</a></div>
-        {instances === null ? <p className="muted">{accountsError ? '账号数据暂不可用，请重试。' : '正在读取账号…'}</p> : !instances.length ? <Empty title="还没有账号"><a href="#accounts">创建第一个实例</a>，登录后即可配置连接。</Empty> : <div className="compact-list">{instances.slice(0, 5).map(i => <a className="compact-row" key={i.id} href={pageLink('accounts', i.id)}><span className="account-avatar">{(i.nickname || i.displayName).slice(0, 1)}</span><span className="row-identity"><strong>{i.displayName}</strong><small>{i.uin || '未绑定 QQ'} · {i.device.name}</small></span><Badge tone={i.online ? 'good' : i.error ? 'bad' : 'neutral'}>{stateName(i.state)}</Badge><span className="overview-secondary">{i.oneBotState}</span></a>)}</div>}
+        {instances === null ? <p className="muted">{accountsError ? '账号数据暂不可用，请重试。' : '正在读取账号…'}</p> : !instances.length ? <Empty title="还没有账号"><a href="#accounts">创建第一个实例</a>，登录后即可配置连接。</Empty> : <div className="compact-list">{instances.slice(0, 5).map(i => <a className="compact-row" key={i.id} href={pageLink('accounts', i.id)}>
+          <span className="account-avatar">{(i.nickname || i.displayName).slice(0, 1)}</span>
+          <span className="row-identity"><strong>{i.displayName}</strong><small>{i.uin || '未绑定 QQ'} · {i.device.name}</small>
+            <small>接收 {i.diagnostics?.receivedMessages ?? '暂无数据'} · OneBot 上报 {i.oneBotDelivery?.sent ?? '暂无数据'}</small>
+          </span>
+          <Badge tone={i.online ? 'good' : i.error ? 'bad' : 'neutral'}>{qqState(i)}</Badge><span className="overview-secondary">{i.oneBotState}</span>
+        </a>)}</div>}
       </section>
       <section className="panel overview-connections"><div className="panel-title"><h2>OneBot 连接</h2><a href="#nodes">管理连接</a></div>
-        {connections === null ? <p className="muted">{connectionsError ? '连接数据暂不可用，请重试。' : '正在读取连接…'}</p> : !connections.length ? <Empty title="尚未配置连接"><a href="#nodes">添加 HTTP 或 WebSocket 连接</a></Empty> : <div className="compact-list">{connections.slice(0, 5).map(c => <a className="compact-row" key={c.id} href={pageLink('nodes', c.instanceId)}><span className="row-identity"><strong>{c.name}<small className="inline-meta">{CONNECTION_KINDS.find(k => k.kind === c.kind)?.title}</small></strong><small className="truncate">{connectionAddress(c)}</small></span><Badge tone={c.status?.state === 'error' ? 'bad' : c.enabled && c.status && nodeAvailable(c.status) ? 'good' : 'neutral'}>{c.enabled ? stateName(c.status?.state ?? '未报告') : '已停用'}</Badge></a>)}</div>}
+        {connections === null ? <p className="muted">{connectionsError ? '连接数据暂不可用，请重试。' : '正在读取连接…'}</p> : !connections.length ? <Empty title="尚未配置连接"><a href="#nodes">添加 HTTP 或 WebSocket 连接</a></Empty> : <div className="compact-list">{connections.slice(0, 5).map(c => <a className="compact-row" key={c.id} href={pageLink('nodes', c.instanceId)}><span className="row-identity"><strong>{c.name}<small className="inline-meta">{CONNECTION_KINDS.find(k => k.kind === c.kind)?.title}</small></strong><small className="truncate">{connectionAddress(c)}</small></span>
+          <Badge tone={c.status?.state === 'error' ? 'bad' : c.status?.state === 'partial' && c.status.errorCount ? 'warn' : c.enabled && c.status && nodeAvailable(c.status) ? 'good' : 'neutral'}>{!c.enabled ? '已停用' : c.status?.state === 'partial' && c.status.errorCount ? '部分异常' : stateName(c.status?.state ?? '未报告')}</Badge>
+        </a>)}</div>}
       </section>
       <section className="panel overview-logs"><div className="panel-title"><h2>最近日志</h2><a href="#logs">查看日志</a></div>
         {!live.logs.length ? <Empty title="等待账号活动">最近收发消息和账号活动会显示在这里。</Empty> : <div className="recent-logs">{live.logs.slice(-10).reverse().map((log, index) => <a key={`${log.time}-${index}`} href={pageLink('logs', log.instanceId)}><time>{timeLabel(log.time)}</time><span className="muted">{logDirectionName(log.direction)}</span><span className="recent-account">{instances?.find(i => i.id === log.instanceId)?.displayName ?? log.instanceId}</span><span className={log.details?.diagnosticCode === 'SIGNING_STORE_ERROR' ? undefined : 'truncate'}>{log.summary}</span></a>)}</div>}

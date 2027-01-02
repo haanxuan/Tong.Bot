@@ -2,6 +2,61 @@ use super::*;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn instances_report_only_the_owners_database_without_creating_missing_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/diagnostics"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 4,
+    })
+    .unwrap();
+    let manager = app.manager().unwrap();
+    let first = manager
+        .add("12345678".into(), "first".into(), "test-kernel")
+        .await
+        .unwrap();
+    let second = manager
+        .add("23456789".into(), "second".into(), "test-kernel")
+        .await
+        .unwrap();
+    let root = manager.root_for(&manager.record_by_id(first).await.unwrap());
+    tong_runtime::messages::insert(
+        &root,
+        "fixture",
+        json!({"message_type":"group","time":123,"message_seq":1,"message":"private-fixture-body"}),
+        42,
+    )
+    .unwrap();
+    let Json(data) = instances(State(app.clone())).await.unwrap();
+    let find = |id: Uuid| {
+        data.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap()
+    };
+    let db = &find(first)["messageDatabase"];
+    assert_eq!(db["messageCount"], 1);
+    assert_eq!(db["earliestTime"], 123);
+    assert_eq!(db["latestTime"], 123);
+    assert_eq!(
+        db["bytes"],
+        root.join("messages.sqlite").metadata().unwrap().len()
+    );
+    assert!(find(second)["messageDatabase"].is_null());
+    assert!(find(second)["oneBotDelivery"].is_null());
+    assert!(!data.to_string().contains("private-fixture-body"));
+    assert!(
+        !manager
+            .root_for(&manager.record_by_id(second).await.unwrap())
+            .join("messages.sqlite")
+            .exists()
+    );
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn connections_above_3000_can_be_created_edited_deleted_and_restored() {
     let temp = tempfile::tempdir().unwrap();
     let config = Config {

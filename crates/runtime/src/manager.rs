@@ -68,6 +68,7 @@ pub struct Manager {
     // 只在创建进程内有效，首次受理登录后不再允许按创建回执回收。
     unstarted: std::sync::Mutex<BTreeMap<uuid::Uuid, uuid::Uuid>>,
     storage_cache: Arc<storage::Cache>,
+    message_monitor: crate::messages::Monitor,
     databases: std::sync::Mutex<BTreeMap<uuid::Uuid, crate::messages::Database>>,
     operation: Mutex<()>,
     store: Store,
@@ -108,6 +109,7 @@ impl Manager {
             unstarted: Default::default(),
             startup,
             storage_cache: Default::default(),
+            message_monitor: Default::default(),
             databases: Default::default(),
             operation: Mutex::new(()),
             store,
@@ -594,6 +596,7 @@ impl Manager {
             "STATE_SYMLINK",
         )?;
         self.accounts.lock().await.remove(&id);
+        self.message_monitor.remove(id).await;
         if let Some(database) = self.databases.lock().unwrap().remove(&id) {
             database.close_idle();
         }
@@ -1003,6 +1006,15 @@ impl Manager {
         Ok(())
     }
     pub async fn snapshot(&self) -> Value {
+        self.build_snapshot(false).await
+    }
+
+    /// 诊断采样只由管理端列表触发，不进入登录、心跳及其他状态读取路径。
+    pub async fn admin_snapshot(&self) -> Value {
+        self.build_snapshot(true).await
+    }
+
+    async fn build_snapshot(&self, diagnostics: bool) -> Value {
         let mut registry = self.registry.lock().await;
         let records = registry.accounts.clone();
         let cache = self.storage_cache.clone();
@@ -1042,6 +1054,16 @@ impl Manager {
         let selected_id = registry.selected;
         let records = registry.accounts.clone();
         drop(registry);
+        let mut databases = if diagnostics {
+            self.message_monitor
+                .snapshot(
+                    self.store.root.clone(),
+                    records.iter().map(|r| r.id).collect(),
+                )
+                .await
+        } else {
+            BTreeMap::new()
+        };
         // Never hold the map lock while awaiting an individual account.
         let accounts = self.accounts.lock().await.clone();
         let mut rows = Vec::with_capacity(records.len());
@@ -1069,7 +1091,16 @@ impl Manager {
                 "enabled":r.packet_debug,"recording":false,"error":null,"packets":0,"bytes":0,"pendingPackets":0,"failedPackets":0,
                 "directory":self.store.root.join(r.id.to_string()).join("packet-debug")
             }));
-            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"lastLoginAt":view.and_then(|v| v.last_login_at),"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status,"rosterCache":r.roster_cache}));
+            let mut row = json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"lastLoginAt":view.and_then(|v| v.last_login_at),"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status,"rosterCache":r.roster_cache});
+            if diagnostics {
+                if let Some(account) = accounts.get(&r.id) {
+                    row["diagnostics"] = account.diagnostics(&status);
+                }
+                if let Some(database) = databases.remove(&r.id) {
+                    row["messageDatabase"] = database;
+                }
+            }
+            rows.push(row);
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }

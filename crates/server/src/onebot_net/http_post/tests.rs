@@ -172,6 +172,10 @@ async fn post_responses_execute_only_explicit_successful_quick_operations() {
     .await;
     receive(&mut rx).await;
     assert!(activity.try_recv().is_err());
+    // 仅按 HTTP 确认计数，不混入快速操作的结果或元事件。
+    assert_eq!(ep.stats.sent.load(Ordering::Relaxed), 8);
+    assert_eq!(ep.stats.failures.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.stats.lost.load(Ordering::Relaxed), 0);
     ep.app.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -213,5 +217,33 @@ async fn http_meta_filter_and_slow_receiver_do_not_block_shutdown() {
         .await
         .unwrap()
         .unwrap();
+    ep.app.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_counts_only_confirmed_gaps_and_continues_after_lag() {
+    let (_temp, mut ep) = fixture().await;
+    let (mut rx, server) = receiver(&mut ep).await;
+    Arc::make_mut(&mut ep.settings).event_types = ["notice".into(), "meta_event".into()].into();
+    let worker = tokio::spawn(report(ep.clone()));
+    assert_eq!(receive(&mut rx).await["sub_type"], "enable");
+    assert_eq!(receive(&mut rx).await["meta_event_type"], "heartbeat");
+    // 当前线程不让出调度，确保订阅者恰好落后 140 条。被覆盖的事件类型不可知。
+    let owner = ep.app.events.scoped(&ep.record.id.to_string());
+    for seq in 0..140 {
+        let kind = if seq < 138 { "message" } else { "notice" };
+        owner.publish_onebot(&ep.record.uin, json!({"post_type":kind,"seq":seq}));
+    }
+    assert_eq!(receive(&mut rx).await["seq"], 138);
+    assert_eq!(receive(&mut rx).await["seq"], 139);
+    assert_eq!(ep.stats.lost.load(Ordering::Relaxed), 12);
+    assert_eq!(ep.stats.lag_events.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.stats.failures.load(Ordering::Relaxed), 0);
+    owner.publish_onebot(&ep.record.uin, json!({"post_type":"notice","seq":140}));
+    assert_eq!(receive(&mut rx).await["seq"], 140);
+    assert!((2..=3).contains(&ep.stats.sent.load(Ordering::Relaxed)));
+    ep.stop.cancel();
+    worker.await.unwrap();
+    server.abort();
     ep.app.close().await.unwrap();
 }

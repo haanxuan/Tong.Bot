@@ -131,8 +131,10 @@ pub(crate) async fn serve(
     channel: Channel<'_>,
     mut queries: mpsc::Receiver<Query>,
     mut changes: broadcast::Receiver<Change>,
+    stats: &Arc<MemberStats>,
 ) {
     let mut cache = cache::Cache::default();
+    cache.stats = stats.clone();
     let ranges = OnceCell::new();
     let limits = Limits::new();
     let mut pending = Pending::new();
@@ -141,7 +143,15 @@ pub(crate) async fn serve(
         let (channel, ranges, limits) = (&channel, &ranges, &limits);
         Box::pin(async move {
             let operation = async {
-                let read = || limits.run(kind, load(channel, kind, ranges));
+                // 获得并发槽后才算真正开始查询。合并的读者不重复计，实际重试另计。
+                let read = || {
+                    limits.run(kind, async {
+                        if matches!(kind, Kind::Members(_)) {
+                            stats.queries.fetch_add(1, Ordering::Relaxed);
+                        }
+                        load(channel, kind, ranges).await
+                    })
+                };
                 let result = read().await;
                 // 只对分页冲突和瞬时队列压力重读一次，退避时不占槽位。
                 if matches!(kind, Kind::Members(_))

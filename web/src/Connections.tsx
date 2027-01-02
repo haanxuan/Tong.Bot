@@ -6,7 +6,12 @@ import { nodeAvailable } from './nodeStatus';
 import { Badge, CopyButton, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { useResource, type Resource } from './workspaceData';
 import { CONNECTION_KINDS, GLOBAL_INSTANCE_ID, GLOBAL_SCOPE_LABEL, connectionAddress, connectionDefaults, connectionFields, createConnectionInput, defaultInstanceId, isListener, newSecret, supportsGlobalScope, switchConnectionKind, validateConnection, type SecretEdit } from './connectionModel';
-import type { ConnectionFields, ConnectionInput, ConnectionKind, ConnectionView, InstanceStatus } from './types';
+import type { ConnectionFields, ConnectionInput, ConnectionKind, ConnectionView, InstanceStatus, NodeStatus } from './types';
+
+function deliveryText(status?: NodeStatus | null) {
+  if (!status?.statsAvailable) return '暂无数据';
+  return [status.sent, status.failures, status.lost].map(n => n ?? '不可用').join(' / ');
+}
 
 const conflictText = '配置已被其他操作更新（409）。当前编辑已保留，请读取最新配置后核对再保存。';
 const isConflict = (error: unknown) => error instanceof ApiError && error.status === 409 && (error.code ?? error.message).toUpperCase() === 'ONEBOT_REVISION_CONFLICT';
@@ -84,11 +89,32 @@ function ConnectionRow({ item, account, focus, busy, onToggle, onEdit, onDelete 
   const visible = focus ? accountStatuses.filter(status => status.instanceId === focus.id) : accountStatuses;
   const status = statusForAccount(item, focus?.id ?? '');
   const tone = status?.state === 'error' ? 'bad' : status?.state === 'partial' ? 'warn' : item.enabled && status && nodeAvailable(status) ? 'good' : 'neutral';
-  const label = stateName(status?.state ?? (global && focus ? 'waiting_login' : '未报告'));
-  const counts = global ? `${String(item.status?.accountCount ?? accountStatuses.length)} 个账号 · 在线 ${String(item.status?.onlineCount ?? accountStatuses.filter(status => status.online).length)} · 已连接 ${String(item.status?.connectedCount ?? accountStatuses.filter(status => status.state === 'connected').length)}${item.status?.waitingCount ? ` · 等待上线 ${String(item.status.waitingCount)}` : ''}${item.status?.errorCount ? ` · 异常 ${String(item.status.errorCount)}` : ''}` : '';
-  return <article className="connection-row"><div className="connection-row-main"><div className="connection-identity"><div className="connection-name"><h2>{item.name}</h2><span className="kind-label">{CONNECTION_KINDS.find(k => k.kind === item.kind)?.title}</span></div><span className="muted">{global ? GLOBAL_SCOPE_LABEL : account?.displayName ?? item.instanceId}</span></div><div className="connection-endpoint"><code>{address}</code><CopyButton text={address} label="复制地址" /></div><div className="connection-runtime"><Badge tone={tone}>{label}</Badge><small>{item.enabled ? '已启用' : '已停用'} · {item.hasAccessToken ? '已设令牌' : '无令牌'}</small>{global && item.status && <small>{counts} · {String(item.status.connections ?? accountStatuses.length)} 条账号连接</small>}</div><div className="connection-row-actions"><label className="switch" htmlFor={switchId}><input id={switchId} type="checkbox" checked={item.enabled} disabled={busy} onChange={onToggle} aria-label={`启用 ${item.name}`} /><span aria-hidden="true" /></label><button className="icon-button" aria-label={`编辑 ${item.name}`} disabled={busy} onClick={onEdit}><Pencil size={16} /></button><button className="icon-button danger-text" aria-label={`删除 ${item.name}`} disabled={busy} onClick={onDelete}><Trash2 size={16} /></button></div></div>
+  const label = status?.state === 'partial' && status.errorCount ? '部分异常' : stateName(status?.state ?? '未报告');
+  const summary = global && !focus ? item.status : null;
+  const counts = summary ? `${summary.accountCount ?? summary.accounts?.length ?? '—'} 个账号 · 在线 ${summary.onlineCount ?? '—'} · 已连接 ${summary.transportConnectedCount ?? summary.connectedCount ?? '—'}${summary.waitingCount ? ` · 等待上线 ${summary.waitingCount}` : ''}${summary.errorCount ? ` · 异常 ${summary.errorCount}` : ''}` : '';
+  return <article className="connection-row"><div className="connection-row-main"><div className="connection-identity"><div className="connection-name"><h2>{item.name}</h2><span className="kind-label">{CONNECTION_KINDS.find(k => k.kind === item.kind)?.title}</span></div><span className="muted">{global ? GLOBAL_SCOPE_LABEL : account?.displayName ?? item.instanceId}</span></div><div className="connection-endpoint"><code>{address}</code><CopyButton text={address} label="复制地址" /></div>
+    <div className="connection-runtime"><Badge tone={tone}>{label}</Badge><small>{item.enabled ? '已启用' : '已停用'} · {item.hasAccessToken ? '已设令牌' : '无令牌'}</small>
+      {summary ? <small>{counts}</small> : status?.online != null && <small>QQ {status.online ? '在线' : '离线'}</small>}
+    </div>
+    <div className="connection-row-actions"><label className="switch" htmlFor={switchId}><input id={switchId} type="checkbox" checked={item.enabled} disabled={busy} onChange={onToggle} aria-label={`启用 ${item.name}`} /><span aria-hidden="true" /></label><button className="icon-button" aria-label={`编辑 ${item.name}`} disabled={busy} onClick={onEdit}><Pencil size={16} /></button><button className="icon-button danger-text" aria-label={`删除 ${item.name}`} disabled={busy} onClick={onDelete}><Trash2 size={16} /></button></div></div>
     {status?.error && <p className="row-error" role="alert">{statusError(status.error)}</p>}
-    <details className="connection-details"><summary>参数与投递统计</summary><dl className="connection-facts"><div><dt>心跳 / 重连 / 超时</dt><dd>{item.heartbeatSeconds}s / {item.reconnectSeconds}s / {item.requestTimeoutSeconds}s</dd></div><div><dt>上报自身消息</dt><dd>{item.reportSelfMessage ? '开启' : '关闭'}</dd></div><div><dt>已发送 / 失败 / 丢失</dt><dd>{String(item.status?.sent ?? 0)} / {String(item.status?.failures ?? 0)} / {String(item.status?.lost ?? 0)}</dd></div>{item.kind === 'http_post' && <div><dt>HTTP 签名密钥</dt><dd>{item.hasHttpSecret ? '已设置' : '未设置'}</dd></div>}</dl>{global && <div className="connection-global"><p className="footnote">全局配置为每个账号独立建立连接，账号上线后自动连接；不会自动登录账号，也不会覆盖账号单独配置的连接。</p>{visible.length ? <dl className="connection-facts">{visible.map(nested => <div key={nested.id ?? String(nested.instanceId ?? '')}><dt>{nested.accountName ?? nested.instanceId ?? '账号'}{nested.uin ? ` · ${nested.uin}` : ''}</dt><dd>{stateName(nested.state ?? '未报告')}{nested.error ? ` · ${statusError(nested.error)}` : ''}</dd></div>)}</dl> : <p className="muted">{accountStatuses.length ? '此账号暂无全局连接状态，等待账号上线后自动建立。' : '暂无账号连接：等待账号上线后自动建立。'}</p>}</div>}</details>
+    <details className="connection-details"><summary>参数与投递统计</summary>
+      <dl className="connection-facts">
+        <div><dt>心跳 / 重连 / 超时</dt><dd>{item.heartbeatSeconds}s / {item.reconnectSeconds}s / {item.requestTimeoutSeconds}s</dd></div>
+        <div><dt>上报自身消息</dt><dd>{item.reportSelfMessage ? '开启' : '关闭'}</dd></div>
+        <div><dt>已发送 / 失败 / 丢失</dt><dd>{item.kind === 'http_api' ? '不适用（仅动作接口）' : deliveryText(status)}</dd></div>
+        {status?.statsAvailable && <div><dt>广播积压次数</dt><dd>{status.lagEvents ?? '不可用'}</dd></div>}
+        {item.kind === 'http_post' && <div><dt>HTTP 签名密钥</dt><dd>{item.hasHttpSecret ? '已设置' : '未设置'}</dd></div>}
+      </dl>
+      {item.kind !== 'http_api' && <p className="footnote">{item.kind === 'http_post' ? '收到 HTTP 2xx 计为成功。' : '每个客户端写入成功计一次，不代表插件已处理。'}不含心跳、生命周期和动作响应。丢失仅指广播在过滤前确认跳过的条数。</p>}
+      {global && <div className="connection-global"><p className="footnote">全局配置为每个账号独立建立连接，账号上线后自动连接；不会自动登录账号，也不会覆盖账号单独配置的连接。</p>
+        {visible.length ? <dl className="connection-facts">{visible.map(nested => <div key={nested.id ?? nested.instanceId}>
+          <dt>{nested.accountName ?? nested.instanceId ?? '账号'}{nested.uin ? ` · ${nested.uin}` : ''}</dt>
+          <dd>{nested.online != null && `QQ ${nested.online ? '在线' : '离线'} · `}{stateName(nested.state ?? '未报告')}{nested.error ? ` · ${statusError(nested.error)}` : ''}</dd>
+          {!focus && <dd>投递：{deliveryText(nested)}</dd>}
+        </div>)}</dl> : <p className="muted">{accountStatuses.length ? '此账号暂无全局连接状态，等待账号上线后自动建立。' : '暂无账号连接：等待账号上线后自动建立。'}</p>}
+      </div>}
+    </details>
   </article>;
 }
 

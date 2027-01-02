@@ -622,13 +622,19 @@ fn instance_rows(value: &Value) -> Vec<Value> {
             "online":status["online"] == true,"tokenReady":status["tokenReady"] == true,
             "signHealthy":true,"error":error,"hasTickets":row["hasSession"] == true,
             "signingRejection":status.get("signingRejection").filter(|r| error.is_some() && r["code"].as_str() == error),
+            "diagnostics":row["diagnostics"],"messageDatabase":row["messageDatabase"],
             "transferSuspended":row["transferSuspended"] == true,
             "packetDebug":row["packetDebug"] == true,"packetDebugStatus":row["packetDebugStatus"]
         })
     }).collect()
 }
 async fn instances(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
-    Ok(Json(Value::Array(instance_rows(&app.status().await))))
+    let Some(manager) = &app.manager else {
+        return Ok(Json(json!([])));
+    };
+    let mut rows = instance_rows(&manager.admin_snapshot().await);
+    app.adapters.attach_delivery(&mut rows);
+    Ok(Json(Value::Array(rows)))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

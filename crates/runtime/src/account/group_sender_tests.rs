@@ -807,6 +807,11 @@ async fn initial_list_and_live_senders_share_one_read_and_stop_releases_cache() 
     .await
     .unwrap();
     assert!(weak.upgrade().is_some());
+    assert!(account.cached_roster(kind, None).await.is_some());
+    let metrics = account.diagnostics(&account.status().await);
+    assert_eq!(metrics["memberQueries"], 1);
+    assert!(metrics["memberHits"].as_u64().unwrap() > 0);
+    assert!(metrics["memberMisses"].as_u64().unwrap() > 0);
     stop.cancel();
     running.await.unwrap().unwrap();
     assert!(weak.upgrade().is_none());

@@ -17,6 +17,14 @@ mod worker;
 pub use worker::MemberWatch;
 pub(crate) use worker::{Change, serve};
 
+#[derive(Default)]
+pub(crate) struct MemberStats {
+    pub hits: std::sync::atomic::AtomicU64,
+    pub misses: std::sync::atomic::AtomicU64,
+    pub evictions: std::sync::atomic::AtomicU64,
+    pub queries: std::sync::atomic::AtomicU64,
+}
+
 pub(crate) const SENDER_TIMEOUT: Duration = Duration::from_secs(8);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(18);
 

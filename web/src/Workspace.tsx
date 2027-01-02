@@ -31,19 +31,38 @@ function WorkspaceContent({ username, onLogout }: { username: string; onLogout: 
   const { load: loadQuota } = quota;
   const liveStore = useLiveStore();
   const liveStatus = useLiveSelector(liveStore, selectStatus);
-  useEffect(() => liveStore.subscribeAccounts(() => {
-    if (document.visibilityState !== 'hidden') void accounts.refresh(true);
-  }), [liveStore, accounts.refresh]);
+  useEffect(() => {
+    // 多账号心跳或重连风暴只触发一次合并刷新；普通消息仍由共享轮询更新。
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = liveStore.subscribeAccounts(() => {
+      if (timer !== undefined || document.visibilityState === 'hidden') return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (document.visibilityState !== 'hidden') void accounts.refresh(true);
+      }, 500);
+    });
+    return () => { stop(); clearTimeout(timer); };
+  }, [liveStore, accounts.refresh]);
   const op = useOperation();
   const page = route.page;
   useEffect(() => {
     if (page === 'overview' && sign.data?.configured) loadQuota();
   }, [page, sign.data?.configured, loadQuota]);
   const nodes = useMemo(() => connectionNodes(connections.data ?? []), [connections.data]);
+  const byAccount = useMemo(() => {
+    const groups = new Map<string, typeof nodes>();
+    for (const node of nodes) {
+      if (!node.instanceId) continue;
+      const existing = groups.get(node.instanceId);
+      if (existing) existing.push(node);
+      else groups.set(node.instanceId, [node]);
+    }
+    return groups;
+  }, [nodes]);
   const instances = useMemo(() => (accounts.data ?? []).map(instance => {
-    const status = instanceOneBotStatus(instance.id, nodes);
+    const status = instanceOneBotStatus(instance.id, byAccount.get(instance.id) ?? []);
     return { ...instance, signConfigured: sign.data?.configured, signState: sign.data?.state, signHealthy: (sign.data?.healthy ?? false) && !!sign.data?.profiles.find(p => p.profile === instance.profile)?.available, oneBotAvailable: status.available, oneBotState: connections.data === null ? '未报告' : status.state };
-  }), [accounts.data, connections.data, sign.data, nodes]);
+  }), [accounts.data, connections.data, sign.data, byAccount]);
   useEffect(() => {
     const changed = () => { setRoute(readRoute()); };
     window.addEventListener('hashchange', changed);

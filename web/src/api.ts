@@ -231,6 +231,8 @@ const statusErrors: Record<string, string> = {
   onebot_port_exhausted: '默认监听端口起始值过高，无法分配空闲端口，请降低模板端口',
   onebot_config_too_large: '连接配置超过服务端存储限制', onebot_config_link_rejected: '连接配置存储路径校验失败',
   onebot_bind_failed: '监听启动失败，请检查端口占用和监听地址',
+  reverse_ws_connect_failed: '反向 WS 连接失败，正在重试',
+  http_post_failed: 'HTTP POST 未收到成功响应，请检查接收端',
   onebot_manager_stopped: '连接管理服务已停止',
   sign_not_configured: '签名服务配置缺失', sign_service_unavailable: '签名服务暂不可用',
   sign_capability_rejected: '签名服务能力校验失败', sign_profile_unavailable: '所选 QQ 协议不可用，请检查 Tong.sign 完整能力；Mac SDK 要求签名服务运行于 Linux x64。',

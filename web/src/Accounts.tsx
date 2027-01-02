@@ -6,6 +6,7 @@ export { signMissing } from './accountActions';
 import { PasswordLogin, waitingForVerification } from './PasswordLogin';
 import { api, ApiError, download, errorText, statusError } from './api';
 import { SigningFields } from './SigningFields';
+import { AccountDiagnostics, qqState } from './Diagnostics';
 import { pageLink } from './navigation';
 import { Badge, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { PROFILES, type InstanceStatus, type MigrationPreview, type NodeStatus, type SignStatus } from './types';
@@ -127,9 +128,13 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
             <a href={pageLink('logs', item.id)}>查看此账号的日志</a>
           </details>}
         </th>
-        <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{item.transferSuspended ? '迁移已导出' : stateName(item.state)}</Badge><small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '已连接 · 未登录' : '未连接'}</small>{item.packetDebug && <small><Badge tone={item.packetDebugStatus?.error ? 'bad' : 'warn'}>{item.packetDebugStatus?.error ? 'Debug 记录异常' : item.packetDebugStatus?.recording ? 'Debug 记录中' : 'Debug 已启用'}</Badge></small>}</td>
+        <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{qqState(item)}</Badge>
+          <small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '运行中 · 未在线' : '未连接'}</small>
+          {item.packetDebug && <small><Badge tone={item.packetDebugStatus?.error ? 'bad' : 'warn'}>{item.packetDebugStatus?.error ? 'Debug 记录异常' : item.packetDebugStatus?.recording ? 'Debug 记录中' : 'Debug 已启用'}</Badge></small>}
+          <AccountDiagnostics item={item} />
+        </td>
         <td data-label="签名 / 认证"><Badge tone={item.signHealthy ? 'good' : signMissing(item, nodes) ? 'warn' : 'neutral'}>{signMissing(item, nodes) ? '配置缺失' : item.signState === 'checking' ? '检测中' : item.signHealthy ? '健康' : '未就绪'}</Badge><small>{item.tokenReady ? '认证就绪' : '认证未就绪'} · {item.hasTickets ? '有票据' : '无票据'}</small></td>
-        <td data-label="OneBot"><a href={`#nodes?${new URLSearchParams({ account: item.id })}`}><Badge tone={item.oneBotAvailable ? 'good' : 'neutral'}>{item.oneBotState || '未报告'}</Badge></a></td>
+        <td data-label="OneBot"><a href={`#nodes?${new URLSearchParams({ account: item.id })}`}><Badge tone={item.oneBotState === '全部异常' ? 'bad' : item.oneBotState?.startsWith('部分') ? 'warn' : item.oneBotAvailable ? 'good' : 'neutral'}>{item.oneBotState || '未报告'}</Badge></a></td>
         <td data-label="协议 / 设备"><span>{item.profile.startsWith('macos-') ? 'Mac QQ' : 'Linux QQ'}</span><details className="device-details"><summary>{item.device.name}</summary><dl><dt>协议版本</dt><dd>{item.profile}</dd><dt>设备状态</dt><dd>{item.device.bound ? '已绑定' : '未绑定'}</dd><dt>实例 ID</dt><dd>{item.id}</dd></dl></details></td>
         <td data-label="操作"><div className="account-actions">{item.transferSuspended ? <button className="small" disabled={op.busy} onClick={() => void op.run(async () => { await api.resume(item.id); await refresh(); setSuccess('本机实例已恢复；启动前请确保迁移目标已停止。'); })}><RotateCcw size={15} />恢复本机</button> : <>
           <button className="primary small" disabled={op.busy || signMissing(item, nodes) || item.online} onClick={() => start(item.id, needsQrLogin(item))}>

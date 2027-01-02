@@ -115,6 +115,25 @@ JSONL 每条含 `schemaVersion:1`、`timeMicros`（Unix 微秒）、`accountId`�
 
 登录态预览最多保留 64 项，10 分钟失效；管理员退出或会话过期会清理预览与密码缓冲，成功导入后移除预览。导出无需临时明文文件；密码和票据不写入浏览器存储或审计。活跃 QQ 内容仅向认证管理员及配置了独立凭据的 OneBot 应用提供。
 
+## 账号诊断与投递统计
+
+`GET /instances` 额外返回以下只读快照。其他操作的实例回执不保证携带诊断数据。空值或字段缺失表示未采样、尚无运行对象或暂不可用，不换算成零。计数保存在内存，不写入日志或消息库。
+
+- `diagnostics.onlineSeconds` 用单调时钟从当前连接首次验证上线起算，离线为 `null`；`reconnects` 是账号运行对象累计进入下一次自动连接尝试的次数，不含每次主动登录的首拨。`lastDisconnect` 仅记录已上线后非主动停止的最近一次掉线，`code` 为原因码，`at` 为记录时的 Unix 毫秒；失败的重拨不会覆盖它。
+- `receivedMessages` 沿用账号接收计数，排除已识别的重复推送，包含收到但索引失败的消息。`queueDepth / queuePeak` 为收件箱当前占用及累计峰值（含通知、撤回、资料补全、等待提交等，共用 64 个位置），不是网络缓冲区。`messageTimeouts` 统计消息发送者补全超时；`pressureTimeouts` 统计满载超时触发的整批降级次数，均不等于丢消息。
+- `memberHits / memberMisses` 是群名单快照有无命中，不保证快照中一定有某成员；绕过缓存和合并到在途请求的读者不算新查找。`memberEvictions` 计 TTL 和容量淘汰，不含主动失效。`memberQueries` 计拿到并发槽后实际启动的群名单加载，分页算一次，重新加载另计。
+- `oneBotDelivery` 汇总该实例当前运行且可上报业务事件的适配器（含全局配置在本实例的分支和旧配置），字段同下。与 `diagnostics` 和连接列表不是单一原子快照。`messageDatabase` 见[数据库监控与维护](message-maintenance.md)。
+
+`GET /onebot/connections` 的 `status` 和 `GET /nodes` 按实例、配置独立统计。仅 `statsAvailable: true` 表示计数有效；纯 HTTP API、仅元事件、禁用、等待启动或绑定失败等情况保留原数值字段供旧客户端解析。旧版无该标记时不要把占位零作为测量值。
+
+| 字段 | 口径 |
+| --- | --- |
+| `sent` | 通过类型及自身消息过滤的业务事件，每个 WS 订阅端 `send` 写入并刷新成功计一次，不代表插件收到或处理；POST 收到 2xx 响应头计一次，不受后续快速操作成败影响。排除动作响应、心跳、生命周期及其他元事件。 |
+| `failures` | 业务事件 WS 写错误、写超时或 POST 请求错误、超时、非 2xx。超时表示投递尝试未获成功确认，不能据此断定对端没收到。握手失败、主动过滤和取消中的不确定写入均不计。 |
+| `lagEvents / lost` | 分别为订阅者收到广播 `Lagged(n)` 的次数和 `n` 之和。环形队列在过滤之前，无法知道被覆盖的数据中有多少本应上报。WS 断开该慢端，POST 继续接收。未订阅、重连空窗、断开时的剩余队列、管理 SSE 缺口均不推算。 |
+
+这些是传输次数而非唯一消息数，同一事件可投向多个客户端。普通网络重连、QQ 离线后保留运行的连接继续累加；重启、替换配置、停用或移除连接时释放旧计数。全局配置按各实例当前分支求和，不再叠加本地配置。POST 的 `connected` 表示最近一次请求（含元事件）获得 2xx，不表示持续存在 TCP 连接；首次结果前为 `configured`。监听可用不表示已有客户端，QQ 是否在线看 `online`，不能由 WS 状态或账号任务 `connected` 推断。
+
 ## 网页 OneBot 配置契约
 
 默认节点使用独立的 `/onebot/defaults` 接口和 `onebot-defaults.json` 私有文件。文件不存在时返回 `{revision:0,connections:[]}`。GET 中各节点沿用连接 DTO，`instanceId:"defaults"`、`status:null`，不回显凭据。PUT 每个节点包含唯一 UUID `id`、`instanceId:"defaults"` 及连接输入字段；整体 `revision` 必须匹配。`accessToken` / `httpSecret` 省略保留原值，空字符串清空；不要把 GET 的 `status`、`hasAccessToken` 等只读字段放入 PUT。保存不创建运行连接、不修改已有账号，空数组可清空模板。
@@ -138,7 +157,7 @@ JSONL 每条含 `schemaVersion:1`、`timeMicros`（Unix 微秒）、`accountId`�
 
 全局配置允许在零账号时创建。启用、修改、停用和删除会应用到所有账号，但各账号只在真实上线后建立自己的连接；新建/导入账号自动继承配置，不自动启动 QQ。账号专属配置仍共存，删除账号只撤销该账号的连接。可在保持 kind 不变的情况下，将反向 WS 配置在账号 UUID 与 `"*"` 之间切换。
 
-全局响应的 `status` 包含 `accounts`（逐账号状态）、`accountCount, onlineCount, connectedCount, waitingCount, errorCount, connections`。汇总 `connected` 表示至少一个账号已连接；`healthy` 仅在有在线账号且所有在线账号均已连接时为 true。`state` 可以为 `partial`，表示部分在线账号已连接。`/nodes` 返回逐账号状态而非全局汇总，`instanceId` 始终是具体账号 UUID；全局节点的 `id` 为 `global:{connectionId}:{instanceId}`，`connectionId` 指向原配置，避免多账号节点 ID 冲突。
+全局 `status` 包含 `accounts`（逐账号状态）、`accountCount, onlineCount, connectedCount, transportConnectedCount, waitingCount, errorCount, connections`。`connectedCount` 仍限 QQ 在线且已连接；`healthy` 仅在有在线账号且所有在线账号均已连接时为 true。`transportConnectedCount` 包括 QQ 离线但 WS 仍连接的账号，`connected` 表示至少一个实际连接。`state` 在排除等待登录的分支后按传输状态汇总，部分连接为 `partial`，异常数见 `errorCount`。`/nodes` 返回逐账号状态，`instanceId` 为具体账号 UUID；全局节点 `id` 为 `global:{connectionId}:{instanceId}`，`connectionId` 指向原配置。
 
 `accessToken` / `httpSecret` 省略保留旧值，传空字符串请求清空。所有连接类型的 `accessToken` 均可选，不设最小或最大长度；填写时仅支持可见 ASCII 字符，不含空格。未设置 token 的 HTTP API / 正向 WS 不要求认证，反向 WS / HTTP 上报不发送 Authorization 头。响应只包含 `hasAccessToken`、`hasHttpSecret`，不会包含秘密原值；`status` 为对应节点真实运行状态。节点列表、保存、更新均返回同一安全 DTO。
 

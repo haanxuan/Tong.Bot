@@ -15,6 +15,20 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it('账号诊断使用接口实测数据，QQ 离线不影响 OneBot 计数', async () => {
+    const item = { ...instance, online: false, state: 'online-verified', oneBotState: '1 节点已连接',
+      diagnostics: { onlineSeconds: null, reconnects: 3, receivedMessages: 42, lastDisconnect: { code: 'CONNECTION_CLOSED', at: 1700000000000 }, queueDepth: 0, queuePeak: 7, messageTimeouts: 2, pressureTimeouts: 1, memberHits: 11, memberMisses: 4, memberEvictions: 2, memberQueries: 6 },
+      oneBotDelivery: { sent: 81, failures: 0, lost: 12, lagEvents: 1 },
+      messageDatabase: { bytes: 2097152, sampledAt: 1700000000000, messageCount: 35, earliestTime: 1650000000, latestTime: 1700000000 } };
+    const { rerender } = render(<Accounts instances={[item]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await userEvent.setup().click(screen.getByText('运行诊断'));
+    for (const value of ['离线 / 3', '42 / 81', '1 / 12', '0 / 7', '11 / 4 / 2', '2.00 MiB / 35 条', '1 节点已连接']) expect(screen.getByText(value)).toBeInTheDocument();
+    expect(screen.getByText(/CONNECTION_CLOSED/)).toBeInTheDocument();
+    expect(screen.getByText(/2022.*至.*2023/)).toBeInTheDocument();
+    rerender(<Overview instances={[item]} connections={[]} sign={null} signError="" live={{ status: 'live', error: '', gap: '', logs: [] }} />);
+    expect(screen.getByText('接收 42 · OneBot 上报 81')).toBeInTheDocument();
+    expect(screen.getByText('离线')).toBeInTheDocument();
+  });
   it('账号、登录弹窗和概览均先显示完整存储建议，再单独展示技术信息', async () => {
     const user = userEvent.setup();
     const code = 'SIGNING_HTTP_OUTCOME_UNKNOWN';

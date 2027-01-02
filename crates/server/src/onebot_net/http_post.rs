@@ -1,15 +1,16 @@
 use super::*;
 
-fn delivery(ep: &Endpoint, ok: bool) {
+fn delivery(ep: &Endpoint, event: &Value, ok: bool) {
+    if event["post_type"] != "meta_event" {
+        ep.stats.delivered(ok);
+    }
     let was_ok = ep.stats.post.swap(ok, Ordering::Relaxed);
     if !ok {
         *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_FAILED");
         adapter_log(ep, "http_post", "disconnected", "HTTP_POST_FAILED");
-    } else {
+    } else if !was_ok {
         *ep.stats.last_error.lock().unwrap() = None;
-        if !was_ok {
-            adapter_log(ep, "http_post", "connected", "HTTP_POST_RECOVERED");
-        }
+        adapter_log(ep, "http_post", "connected", "HTTP_POST_RECOVERED");
     }
 }
 
@@ -56,11 +57,11 @@ async fn post_event(ep: &Endpoint, client: &reqwest::Client, event: &Value) {
     let response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         _ => {
-            delivery(ep, false);
+            delivery(ep, event, false);
             return;
         }
     };
-    delivery(ep, true);
+    delivery(ep, event, true);
     // Only message/request events define quick operations. In particular a
     // generic receiver's response must not turn a heartbeat into a write action.
     if !matches!(event["post_type"].as_str(), Some("message" | "request"))
@@ -126,8 +127,8 @@ pub(super) async fn report(ep: Endpoint) {
                 event = events.recv() => match event {
                     Ok(event) if ep.settings.accepts(&event) => post_event(&ep, &client, &event).await,
                     Ok(_) => {},
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_EVENT_GAP");
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        ep.stats.lagged(skipped);
                         adapter_log(&ep, "http_post", "error", "HTTP_POST_EVENT_GAP");
                     },
                     Err(_) => break,

@@ -125,6 +125,9 @@ impl Account {
         let (snapshot, index) = match self.member_position(group, sender).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
+                if error.code == "REQUEST_TIMEOUT" {
+                    self.diagnostics.timeout();
+                }
                 tracing::warn!(
                     operation = "group-sender",
                     group_id = group,
@@ -177,11 +180,21 @@ impl Account {
         };
         // Reuse the connection's profile cache and coalesced requests. A slow
         // or unavailable profile must not prevent delivery of the message.
-        if let Ok(Ok(snapshot)) = timeout(
+        let result = timeout(
             Duration::from_secs(2),
             self.roster(Kind::Profile(uin), false, Some(uin)),
         )
-        .await
+        .await;
+        if matches!(
+            result,
+            Err(_)
+                | Ok(Err(Error {
+                    code: "REQUEST_TIMEOUT"
+                }))
+        ) {
+            self.diagnostics.timeout();
+        }
+        if let Ok(Ok(snapshot)) = result
             && let Snapshot::Detail(profile) = snapshot.as_ref()
             && profile["user_id"].as_u64() == Some(u64::from(uin))
             && let Some(name) = profile["nickname"].as_str().filter(|name| !name.is_empty())

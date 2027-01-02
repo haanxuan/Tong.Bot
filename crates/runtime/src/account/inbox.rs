@@ -41,6 +41,11 @@ pub(super) struct Inbox<'a> {
     storing: Option<BoxFuture<'static, Stored>>,
 }
 
+impl Drop for Inbox<'_> {
+    fn drop(&mut self) {
+        self.account.diagnostics.depth(0);
+    }
+}
 impl<'a> Inbox<'a> {
     pub fn new(
         account: &'a Account,
@@ -78,6 +83,7 @@ impl<'a> Inbox<'a> {
     pub fn push(&mut self, raw: Raw) {
         debug_assert!(!self.full());
         self.queue.push_back((raw.chat, Job::Raw(raw)));
+        self.account.diagnostics.depth(self.len());
     }
 
     pub fn notice(&mut self, n: Notification, budget: Option<OwnedSemaphorePermit>) {
@@ -93,6 +99,7 @@ impl<'a> Inbox<'a> {
             }
         }
         self.queue.push_back((chat, Job::Notice(n, budget)));
+        self.account.diagnostics.depth(self.len());
     }
 
     pub fn recall(&mut self, notices: Vec<Recall>, budget: Option<OwnedSemaphorePermit>) {
@@ -114,6 +121,7 @@ impl<'a> Inbox<'a> {
             }))
         };
         self.queue.push_back((chat, Job::Recall(notices, budget)));
+        self.account.diagnostics.depth(self.len());
     }
 
     fn current(&self) -> bool {
@@ -244,6 +252,7 @@ impl<'a> Inbox<'a> {
         }
         // 提交和发布是同一个串行出口。写库期间也不让撤回先查索引。
         if self.storing.is_none() && self.start_ready() {
+            self.account.diagnostics.depth(self.len());
             return;
         }
         // 只有满载且没有可提交的消息才降级；不延长已开始的等待期限。
@@ -260,6 +269,7 @@ impl<'a> Inbox<'a> {
         tokio::select! {
             Some(()) = self.joins.finish_next(), if self.joins.len() != 0 => {},
             _ = async { tokio::time::sleep_until(self.lookup_deadline.unwrap()).await }, if self.lookup_deadline.is_some() => {
+                self.account.diagnostics.pressure_timeout();
                 self.lookups.cancel();
                 self.lookups = CancellationToken::new();
                 self.lookup_deadline = None;
@@ -282,7 +292,7 @@ impl<'a> Inbox<'a> {
                 self.queue.remove(i);
                 let (message, permit) = match result {
                     Ok(admitted) => admitted,
-                    Err(error) => { self.failed(error); return; }
+                    Err(error) => { self.failed(error); self.account.diagnostics.depth(self.len()); return; }
                 };
                 self.lookup_deadline = None;
                 if !self.current() {
@@ -300,6 +310,7 @@ impl<'a> Inbox<'a> {
                 }
             }
         }
+        self.account.diagnostics.depth(self.len());
     }
 
     pub async fn drain(
@@ -311,6 +322,7 @@ impl<'a> Inbox<'a> {
         self.lookups.cancel();
         // 已断线，不能再等旧连接的 UID 补查，也不能把它转移到新连接。
         self.joins = group_join::Pending::new(self.account, self.store, self.owner, self.uid);
+        self.account.diagnostics.depth(self.len());
         let mut terminal = Ok(());
         // 仅接收已验证连接中的普通消息。旧连接的控制推送、名单变更、ACK 不重放。
         for push in pending {
@@ -437,6 +449,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(inbox.len(), 0);
+        let metrics = account.diagnostics(&account.status().await);
+        assert_eq!(metrics["queueDepth"], 0);
+        assert_eq!(metrics["queuePeak"], 3);
+        assert_eq!(metrics["receivedMessages"], 2);
         for sequence in 1..=2 {
             let event = events.try_recv().unwrap();
             assert_eq!(event["message_seq"], sequence);

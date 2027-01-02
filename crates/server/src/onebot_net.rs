@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
@@ -200,10 +200,44 @@ fn save_settings(app: &App, record: &Record, connections: &ConnectionSettings) -
 struct Stats {
     clients: AtomicUsize,
     reverse: AtomicBool,
+    reverse_retry: AtomicBool,
     post: AtomicBool,
+    sent: AtomicU64,
+    failures: AtomicU64,
+    lost: AtomicU64,
+    lag_events: AtomicU64,
     last_error: std::sync::Mutex<Option<&'static str>>,
 }
+impl Stats {
+    // 只在传输层返回结果后计数；取消中的写入结果未知，不推断成功或丢失。
+    fn delivered(&self, ok: bool) {
+        let counter = if ok { &self.sent } else { &self.failures };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    fn lagged(&self, skipped: u64) {
+        // 广播发生在过滤前，无法还原被覆盖的事件类型。
+        self.lag_events.fetch_add(1, Ordering::Relaxed);
+        self.lost.fetch_add(skipped, Ordering::Relaxed);
+    }
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveryCounts {
+    sent: u64,
+    failures: u64,
+    lost: u64,
+    lag_events: u64,
+}
+impl DeliveryCounts {
+    fn add(&mut self, stats: &Stats) {
+        self.sent += stats.sent.load(Ordering::Relaxed);
+        self.failures += stats.failures.load(Ordering::Relaxed);
+        self.lost += stats.lost.load(Ordering::Relaxed);
+        self.lag_events += stats.lag_events.load(Ordering::Relaxed);
+    }
+}
 struct Running {
+    reports: bool,
     stop: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
     http_addr: Option<SocketAddr>,
@@ -284,6 +318,32 @@ async fn release_displaced(
 }
 
 impl Adapters {
+    pub(super) fn attach_delivery(&self, rows: &mut [Value]) {
+        // 重配可能正在等待网络任务退出，不让它阻塞账号诊断。
+        let Ok(entries) = self.entries.try_lock() else {
+            return;
+        };
+        for row in rows {
+            let Some(id) = row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+                continue;
+            };
+            let Some(adapters) = entries.get(&id) else {
+                continue;
+            };
+            let mut counts = None;
+            for adapter in adapters.values() {
+                let Some(running) = &adapter.running else {
+                    continue;
+                };
+                if running.reports {
+                    counts
+                        .get_or_insert_with(DeliveryCounts::default)
+                        .add(&running.stats);
+                }
+            }
+            row["oneBotDelivery"] = json!(counts);
+        }
+    }
     pub(super) fn watch(app: &Arc<App>) {
         // Subscribe before inspecting state so a concurrent login cannot be missed.
         let mut events = app.events.subscribe_account_changes(None);
@@ -616,14 +676,16 @@ fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&R
                 if entry.is_some_and(|e| e.stats.reverse.load(Ordering::Relaxed)) {
                     ("connected", true, kind)
                 } else {
-                    ("reconnecting", false, kind)
+                    let retry =
+                        entry.is_some_and(|e| e.stats.reverse_retry.load(Ordering::Relaxed));
+                    (if retry { "reconnecting" } else { "starting" }, false, kind)
                 }
             }
             "http_post" => {
                 if entry.is_some_and(|e| e.stats.post.load(Ordering::Relaxed)) {
                     ("connected", true, kind)
                 } else {
-                    ("reconnecting", false, kind)
+                    ("configured", false, kind)
                 }
             }
             _ => ("error", false, "ONEBOT_KIND_INVALID"),
@@ -643,7 +705,18 @@ fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&R
     } else {
         entry.map_or(0, |e| e.stats.clients.load(Ordering::Relaxed))
     };
-    json!({"id":id,"connectionId":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"accountName":record.label,"uin":record.uin,"online":online,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":connections})
+    let stats = entry.filter(|e| enabled && e.reports && kind != "http_api");
+    let mut counts = DeliveryCounts::default();
+    if let Some(running) = stats {
+        counts.add(&running.stats);
+    }
+    json!({
+        "id":id,"connectionId":row["id"],"name":row["name"],"kind":kind,"transport":transport,
+        "instanceId":record.id,"accountName":record.label,"uin":record.uin,"online":online,
+        "state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),
+        "configured":enabled,"error":error,"connections":connections,"statsAvailable":stats.is_some(),
+        "sent":counts.sent,"failures":counts.failures,"lost":counts.lost,"lagEvents":counts.lag_events
+    })
 }
 
 pub(super) async fn global_connection_status(app: &Arc<App>, row: &Value) -> Value {
@@ -667,6 +740,8 @@ fn global_connection_state(row: &Value, accounts: Vec<Value>) -> Value {
         .iter()
         .filter(|account| account["online"] == true && account["connected"] == true)
         .count();
+    // 保留 connectedCount 的旧口径；传输层可能在 QQ 离线时仍维持连接。
+    let sockets = accounts.iter().filter(|a| a["connected"] == true).count();
     let errors = accounts
         .iter()
         .filter(|account| account["state"] == "error")
@@ -677,11 +752,11 @@ fn global_connection_state(row: &Value, accounts: Vec<Value>) -> Value {
         .count();
     let state = if !enabled {
         "disabled"
-    } else if online == 0 {
+    } else if accounts.len() == waiting {
         "waiting_login"
-    } else if connected == online {
+    } else if sockets == accounts.len() - waiting {
         "connected"
-    } else if connected > 0 {
+    } else if sockets > 0 {
         "partial"
     } else if errors > 0 {
         "error"
@@ -707,9 +782,11 @@ fn global_connection_state(row: &Value, accounts: Vec<Value>) -> Value {
     json!({
         "id":row["id"],"name":row["name"],"kind":row["kind"],"transport":row["kind"],
         "instanceId":GLOBAL_INSTANCE_ID,"state":state,"configured":enabled,
-        "connected":enabled && connected > 0,"healthy":enabled && online > 0 && connected == online,
+        "connected":enabled && sockets > 0,"healthy":enabled && online > 0 && connected == online,
+        "transportConnectedCount":sockets,
         "error":error,"accountCount":accounts.len(),"onlineCount":online,
         "connectedCount":connected,"waitingCount":waiting,"errorCount":errors,
+        "statsAvailable":accounts.iter().any(|a| a["statsAvailable"] == true),"lagEvents":total("lagEvents"),
         "connections":total("connections"),"sent":total("sent"),"failures":total("failures"),"lost":total("lost"),
         "accounts":accounts
     })
@@ -799,6 +876,7 @@ async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
             let stats = Arc::new(Stats::default());
             *stats.last_error.lock().unwrap() = Some(e.0);
             Running {
+                reports: false,
                 stop: app.stop.child_token(),
                 tasks: vec![],
                 http_addr: None,
@@ -899,6 +977,8 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
         .as_ref()
         .and_then(|listener| listener.local_addr().ok());
     let uin = record.uin.clone();
+    let reports = (s.ws || !s.reverse_url.is_empty() || !s.post_url.is_empty())
+        && s.event_types.iter().any(|kind| kind != "meta_event");
     let stop = app.stop.child_token();
     let stats = Arc::new(Stats::default());
     let ep = Endpoint {
@@ -953,6 +1033,7 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
         tasks.push(tokio::spawn(report(ep)))
     }
     Ok(Running {
+        reports,
         stop,
         tasks,
         http_addr,
@@ -1143,6 +1224,7 @@ async fn reverse(ep: Endpoint) {
                     *ep.stats.last_error.lock().unwrap() = None;
                     adapter_log(&ep, "reverse_ws", "connected", "ONEBOT_REVERSE_CONNECTED");
                     session(ep.clone(), socket, WsRole::Universal).await;
+                    ep.stats.reverse_retry.store(true, Ordering::Relaxed);
                     ep.stats.reverse.store(false, Ordering::Relaxed);
                 }
                 _ => {

@@ -192,6 +192,11 @@ async fn global_reverse_ws_has_independent_identities_events_actions_and_granula
     );
     action(sockets.get_mut(&first.uin).unwrap(), "no-second-event").await;
     action(&mut private, "private-owner").await;
+    let mut owners = [json!({"id":first.id}), json!({"id":second.id})];
+    app.adapters.attach_delivery(&mut owners);
+    assert_eq!(owners[0]["oneBotDelivery"]["sent"], 2);
+    assert_eq!(owners[1]["oneBotDelivery"]["sent"], 1);
+    assert_eq!(owners[0]["oneBotDelivery"]["lagEvents"], 0);
     {
         let entries = app.adapters.entries.lock().await;
         assert_eq!(entries[&first.id].len(), 2);
@@ -204,7 +209,15 @@ async fn global_reverse_ws_has_independent_identities_events_actions_and_granula
                 entries[&record.id]["global:shared"].running.as_ref(),
             )
         });
+        for state in &states {
+            assert_eq!(state["statsAvailable"], true);
+            assert_eq!(state["sent"], 1);
+        }
         let summary = global_connection_state(&rows[0], states.into());
+        assert_eq!(summary["statsAvailable"], true);
+        assert_eq!(summary["sent"], 2);
+        assert_eq!(summary["failures"], 0);
+        assert_eq!(summary["lost"], 0);
         assert_eq!(summary["state"], "connected");
         assert_eq!(summary["onlineCount"], 2);
         assert_eq!(summary["connectedCount"], 2);

@@ -115,6 +115,9 @@ async fn stalled_write_disconnects_and_releases_the_session() {
         .expect("write deadline not enforced")
         .unwrap();
     assert_eq!(ep.stats.clients.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.stats.failures.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.stats.sent.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.stats.lost.load(Ordering::Relaxed), 0);
     let event = std::iter::from_fn(|| diagnostics.try_recv().ok())
         .find(|event| event.data["code"] == "ONEBOT_WS_WRITE_TIMEOUT")
         .expect("write timeout not reported");
@@ -180,6 +183,8 @@ async fn blocked_session_cancels_its_pending_lookups_on_shutdown() {
         .unwrap()
         .unwrap();
     assert_eq!(ep.stats.clients.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.stats.failures.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.stats.sent.load(Ordering::Relaxed), 0);
     drop(guard);
     tokio::time::resume();
     check_other_requests(&ep).await;
@@ -207,6 +212,10 @@ async fn event_gap_disconnects_only_the_lagging_subscriber() {
         .unwrap()
         .unwrap();
     assert_eq!(ep.stats.clients.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.stats.lag_events.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.stats.lost.load(Ordering::Relaxed), 140 - 128);
+    assert_eq!(ep.stats.sent.load(Ordering::Relaxed), 142);
+    assert_eq!(ep.stats.failures.load(Ordering::Relaxed), 0);
     assert!(
         std::iter::from_fn(|| diagnostics.try_recv().ok())
             .any(|event| event.data["code"] == "ONEBOT_WS_EVENT_GAP")

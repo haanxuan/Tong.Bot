@@ -99,18 +99,19 @@ async fn write_frames<M: Frame>(
     let mut status = meta.then(|| StatusFeed::new(ep));
     let mut connect = meta.then(|| lifecycle(ep, "connect"));
     loop {
-        let frame = if let Some(first) = connect.take() {
-            M::json(&first)
+        let (frame, report) = if let Some(first) = connect.take() {
+            (M::json(&first), false)
         } else {
             tokio::select! {
                 reply = replies.recv() => {
                     let Some(reply) = reply else { return DISCONNECTED };
-                    M::json(&reply)
+                    (M::json(&reply), false)
                 }
                 event = async { events.as_mut().unwrap().recv().await }, if events.is_some() => {
                     let event = match event {
                         Ok(event) => event,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            ep.stats.lagged(skipped);
                             tracing::warn!(operation="onebot-ws", code="ONEBOT_WS_EVENT_GAP",
                                 account_id=%ep.record.id, skipped);
                             return "ONEBOT_WS_EVENT_GAP";
@@ -120,17 +121,21 @@ async fn write_frames<M: Frame>(
                     if !ep.settings.accepts(&event) {
                         continue;
                     }
-                    M::json(&event)
+                    (M::json(&event), event["post_type"] != "meta_event")
                 }
                 state = async { status.as_mut().unwrap().next(ep).await }, if meta => {
                     let Some(state) = state else { return DISCONNECTED };
-                    M::json(&heartbeat(ep, state))
+                    (M::json(&heartbeat(ep, state)), false)
                 }
             }
         };
         // A timed-out flush may have sent part of the frame. Discard the whole
         // connection rather than retrying or attempting to reuse its sink.
-        match tokio::time::timeout(deadline, sink.send(frame)).await {
+        let result = tokio::time::timeout(deadline, sink.send(frame)).await;
+        if report {
+            ep.stats.delivered(matches!(result, Ok(Ok(()))));
+        }
+        match result {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return DISCONNECTED,
             Err(_) => {

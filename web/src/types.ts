@@ -6,6 +6,19 @@ export type SigningRejection = {
   remoteCode: string; remoteRequestId?: string | null; route: string;
   action?: string | null; platform?: string | null; attempt: number;
 };
+export interface DeliveryCounts {
+  sent: number; failures: number; lost: number; lagEvents: number;
+}
+export interface AccountDiagnostics {
+  onlineSeconds: number | null; reconnects: number; receivedMessages: number;
+  lastDisconnect: { code: string; at: number | null } | null;
+  queueDepth: number; queuePeak: number; messageTimeouts: number; pressureTimeouts: number;
+  memberHits: number; memberMisses: number; memberEvictions: number; memberQueries: number;
+}
+export interface MessageDatabase {
+  bytes: number; sampledAt: number | null; messageCount?: number; countUpperBound?: number;
+  earliestTime?: number | null; latestTime?: number | null;
+}
 export interface InstanceStatus {
   id: string; displayName: string; profile: string; device: DeviceIdentity;
   uin: number; nickname: string; state: string; connected: boolean; online: boolean;
@@ -17,6 +30,8 @@ export interface InstanceStatus {
   packetDebugStatus?: { enabled: boolean; recording: boolean; error: string | null; packets: number; bytes: number; failedPackets?: number; directory: string } | null;
   rosterCache?: boolean;
   oneBotState?: string; oneBotConnected?: boolean; oneBotAvailable?: boolean; signConfigured?: boolean;
+  diagnostics?: AccountDiagnostics | null; messageDatabase?: MessageDatabase | null;
+  oneBotDelivery?: DeliveryCounts | null;
   signState?: SignStatus['state'];
 }
 export interface QqLog {
@@ -69,6 +84,8 @@ export interface NodeStatus {
   connectionId?: string; accountName?: string; uin?: string; online?: boolean;
   accounts?: NodeStatus[]; accountCount?: number; onlineCount?: number; connectedCount?: number;
   waitingCount?: number; errorCount?: number; connections?: number;
+  statsAvailable?: boolean; transportConnectedCount?: number;
+  sent?: number; failures?: number; lost?: number; lagEvents?: number;
   [key: string]: unknown;
 }
 export type ConnectionKind = 'http_api' | 'forward_ws' | 'reverse_ws' | 'http_post';

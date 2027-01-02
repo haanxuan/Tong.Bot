@@ -174,5 +174,39 @@ async fn reverse_connections_obey_self_message_filter_reconnect_and_handshake_ti
     .await
     .unwrap();
     drop(stalled);
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reconnected = tokio_tungstenite::accept_async(stream).await.unwrap();
+    reconnected
+        .send(WsMessage::json(&json!({"action":"get_status"})))
+        .await
+        .unwrap();
+    let next = async |socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>| {
+        let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Value>(&frame.into_text().unwrap()).unwrap()
+    };
+    assert_eq!(next(&mut reconnected).await["retcode"], 0);
+    events.publish_onebot(&record.uin, json!({"post_type":"notice"}));
+    events.publish_onebot(
+        &record.uin,
+        json!({"post_type":"message","marker":"resumed"}),
+    );
+    assert_eq!(next(&mut reconnected).await["marker"], "resumed");
+    assert_eq!(
+        next(sockets.get_mut("Bearer self").unwrap()).await["marker"],
+        "resumed"
+    );
+    for (row, expected) in rows.iter().zip([2, 3]) {
+        let status = connection_status(&app, &record, row).await;
+        assert_eq!(status["sent"], expected);
+        assert_eq!(status["failures"], 0);
+        assert_eq!(status["lost"], 0);
+    }
     app.close().await.unwrap();
 }

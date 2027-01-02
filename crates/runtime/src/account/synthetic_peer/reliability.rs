@@ -79,8 +79,13 @@ async fn repeated_stable_sessions_each_get_one_notice_and_stop_interrupts_backof
     for generation in 1..=5 {
         let mut peer = timeout(Duration::from_secs(3), h.online()).await.unwrap();
         assert_eq!(h.account.online_generation(), Some(generation));
+        let metrics = h.account.diagnostics(&h.account.status().await);
+        assert_eq!(metrics["reconnects"], generation - 1);
+        assert!(metrics["onlineSeconds"].as_u64().unwrap() < 3);
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(31)).await;
+        let metrics = h.account.diagnostics(&h.account.status().await);
+        assert!(metrics["onlineSeconds"].as_u64().unwrap() >= 31);
         tokio::time::resume();
         // 让长连接心跳处于等待回复中，期间 ACK 也必须继续发送。
         let (_, cmd) = timeout(Duration::from_secs(1), request(&mut peer))
@@ -100,6 +105,10 @@ async fn repeated_stable_sessions_each_get_one_notice_and_stop_interrupts_backof
             .await
             .unwrap();
         assert_eq!(retry.data["attempt"], 1);
+        let metrics = h.account.diagnostics(&h.account.status().await);
+        assert!(metrics["onlineSeconds"].is_null());
+        assert_eq!(metrics["lastDisconnect"]["code"], retry.data["code"]);
+        assert!(metrics["lastDisconnect"]["at"].is_number());
         assert_eq!(h.notices.try_recv().unwrap()["notice_type"], "bot_offline");
         assert!(h.notices.is_empty());
     }

@@ -99,7 +99,10 @@ describe('localized logs and listener availability', () => {
     expect(nodes).toHaveLength(2);
     expect(nodes.every(node => node.instanceId !== '*')).toBe(true);
     expect(instanceOneBotStatus('one', nodes)).toEqual({ available: true, state: '1 节点已连接' });
-    expect(instanceOneBotStatus('two', nodes)).toEqual({ available: false, state: '未连接' });
+    expect(instanceOneBotStatus('two', nodes)).toEqual({ available: false, state: '重连中' });
+    const bad = { instanceId: 'one', state: 'error' };
+    expect(instanceOneBotStatus('one', [...nodes, bad])).toEqual({ available: true, state: '部分异常' });
+    expect(instanceOneBotStatus('one', [bad])).toEqual({ available: false, state: '全部异常' });
     expect(instanceOneBotStatus('three', nodes)).toEqual({ available: false, state: '未配置节点' });
     expect(connectionNodes([{ instanceId: '*', status: { instanceId: '*', state: 'waiting_login', accounts: [] } }])).toEqual([]);
   });
