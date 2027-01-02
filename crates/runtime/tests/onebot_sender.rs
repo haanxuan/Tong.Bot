@@ -196,13 +196,115 @@ fn group_role_and_permission_flags_stay_consistent_in_live_and_stored_events() {
 }
 
 #[test]
+fn first_live_group_permissions_do_not_depend_on_body_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let mut seq = 100;
+    for (past, now) in [
+        (Some("admin"), Some("member")),
+        (Some("admin"), None),
+        (None, Some("member")),
+        (Some("owner"), Some("admin")),
+        (Some("owner"), Some("member")),
+        (Some("owner"), None),
+        (Some("member"), Some("owner")),
+    ] {
+        for (history_len, live_len) in [(2, 1), (1, 1), (1, 2)] {
+            seq += 1;
+            let mut old = group_with_app(seq, "名片", u(4, 537395438));
+            old.sender_nickname = Some("昵称".into());
+            old.sender_role = past;
+            let mut live = group_message(seq, "名片");
+            live.sender_nickname = Some("昵称".into());
+            live.sender_role = now;
+            // 较长的正文未必同时携带昵称和名片。
+            if history_len > live_len {
+                old.sender_name = None;
+                old.sender_nickname = None;
+            } else if live_len > history_len {
+                live.sender_name = None;
+                live.sender_nickname = None;
+            }
+            old.segments.resize(history_len, old.segments[0].clone());
+            live.segments.resize(live_len, live.segments[0].clone());
+            let history = messages::history_message(&root, OWNER, &old).unwrap();
+            let id = history["message_id"].as_i64().unwrap();
+            let event = messages::receive(&root, OWNER, &live).unwrap().unwrap();
+            let mut expected = json!({"user_id": SENDER, "nickname": "昵称", "card": "名片"});
+            if let Some(role) = now {
+                expected["role"] = role.into();
+                expected["is_owner"] = (role == "owner").into();
+                expected["is_admin"] = (role != "member").into();
+            }
+            assert_eq!(event["sender"], expected, "{past:?} → {now:?}");
+            assert_eq!(event["message_id"], id);
+            assert_eq!(event["message_seq"], seq);
+            assert_eq!(event["sub_appid"], 537395438);
+            assert_eq!(
+                event["message"].as_array().unwrap().len(),
+                history_len.max(live_len)
+            );
+            assert_eq!(messages::get(&root, id).unwrap()["sender"], expected);
+
+            // 先补更完整的历史，再收到更长的重复推送，都不能改写首次权限。
+            old.segments.resize(3, old.segments[0].clone());
+            let replay = messages::history_message(&root, OWNER, &old).unwrap();
+            assert_eq!(replay["sender"], expected);
+            assert_eq!(replay["message"].as_array().unwrap().len(), 3);
+            assert_eq!(messages::get(&root, id).unwrap()["sender"], expected);
+            old.segments.resize(4, old.segments[0].clone());
+            assert!(messages::receive(&root, OWNER, &old).unwrap().is_none());
+            let saved = messages::get(&root, id).unwrap();
+            assert_eq!(saved["sender"], expected);
+            assert_eq!(saved["message"].as_array().unwrap().len(), 4);
+        }
+    }
+}
+
+#[test]
+fn confirmed_group_receipt_claims_history_with_its_own_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let mut msg = group_message(22, "本人");
+    msg.sender_uin = Some(OWNER.into());
+    msg.sender_role = Some("owner");
+    let history = messages::history_message(&root, OWNER, &msg).unwrap();
+    let id = history["message_id"].as_i64().unwrap();
+    let db = rusqlite::Connection::open(root.join("messages.sqlite")).unwrap();
+    let pending = || {
+        db.query_row("SELECT count(*) FROM history_only WHERE id=?1", [id], |r| {
+            r.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(pending(), 1);
+    let receipt = json!({"post_type":"message_sent", "message_type":"group", "self_id":999,
+        "user_id":999, "message_seq":22, "client_sequence":44, "message_random":22,
+        "time":100, "message":[], "sender":{"user_id":999, "role":"admin",
+        "is_admin":true, "is_owner":false}});
+    let (event, publish) = messages::record_sent(&root, "sent", receipt, 123456)
+        .unwrap()
+        .unwrap();
+    assert!(publish);
+    assert_eq!(pending(), 0);
+    assert_eq!(event["message_id"], id);
+    assert_eq!(event["sender"]["role"], "admin");
+    assert_eq!(event["sender"]["is_admin"], true);
+    assert_eq!(event["sender"]["is_owner"], false);
+    assert_eq!(event["sender"]["card"], "本人");
+    assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+    assert_eq!(messages::get(&root, id).unwrap()["sender"], event["sender"]);
+}
+
+#[test]
 fn concurrent_history_and_pushes_share_a_single_live_claim() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private");
     let _owner = messages::Database::new(&root);
     let gate = std::sync::Barrier::new(4);
     let run = |live| {
-        let msg = group_message(9, "群名片");
+        let mut msg = group_message(9, "群名片");
+        msg.sender_role = Some(if live { "member" } else { "admin" });
         gate.wait();
         if live {
             messages::receive(&root, OWNER, &msg).unwrap()
@@ -214,10 +316,21 @@ fn concurrent_history_and_pushes_share_a_single_live_claim() {
         let jobs = [true, false, true, false].map(|live| scope.spawn(move || run(live)));
         let [a, b, c, d] = jobs.map(|job| job.join().unwrap());
         assert_ne!(a.is_some(), c.is_some());
-        let id = a.or(c).unwrap()["message_id"].clone();
+        let event = a.or(c).unwrap();
+        assert_eq!(event["sender"]["role"], "member");
+        let id = event["message_id"].clone();
+        let saved = messages::get(&root, id.as_i64().unwrap()).unwrap();
+        assert_eq!(saved["sender"], event["sender"]);
         assert_eq!(b.unwrap()["message_id"], id);
         assert_eq!(d.unwrap()["message_id"], id);
     });
+    let db = rusqlite::Connection::open(root.join("messages.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM history_only", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(
         messages::history(&root, "group", 123456, 0, 20, true).unwrap()["messages"]
             .as_array()
@@ -247,6 +360,9 @@ fn sent_receipt_history_and_device_push_publish_only_once_in_any_order() {
                 "message_random":22,"time":100,"message":[]});
             let mut events = Vec::new();
             for source in order.chars() {
+                if !private {
+                    msg.sender_role = Some(if source == 'h' { "owner" } else { "member" });
+                }
                 match source {
                     'h' => assert_eq!(
                         messages::history_message(&root, OWNER, &msg).unwrap()["message_id"],
@@ -284,6 +400,21 @@ fn sent_receipt_history_and_device_push_publish_only_once_in_any_order() {
                     "HISTORY_SEQUENCE_NOT_FOUND",
                     "{order}"
                 );
+            } else {
+                // 发送回执没有确认权限；只有设备推送先领取时才有成员身份。
+                let pushed = order.find('p').unwrap() < order.find('s').unwrap();
+                for row in [&events[0], &saved] {
+                    let sender = &row["sender"];
+                    if pushed {
+                        assert_eq!(sender["role"], "member", "{order}");
+                        assert_eq!(sender["is_admin"], false);
+                        assert_eq!(sender["is_owner"], false);
+                    } else {
+                        for key in ["role", "is_admin", "is_owner"] {
+                            assert!(sender.get(key).is_none(), "{order}: {key}");
+                        }
+                    }
+                }
             }
         }
     }

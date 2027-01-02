@@ -152,28 +152,48 @@ pub fn insert(root: &Path, key: &str, event: Value, peer: i64) -> Result<Option<
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    let (event, change) = insert_on(&tx, key, event, peer)?;
+    let (event, change) = insert_on(&tx, key, event, peer, Source::Index)?;
     tx.commit().map_err(db_error)?;
     Ok((change != Change::Existing).then_some(event))
+}
+
+enum Source {
+    Index,
+    Push,
+    Receipt,
 }
 
 #[derive(PartialEq, Eq)]
 enum Change {
     Inserted,
+    Claimed,
     Alias,
     Existing,
 }
 
-// 与入库共用一个立即事务。历史只标记新行；别名不能重新取得发布权。
-fn claim_live(tx: &Connection, event: &Value, change: Change) -> Result<bool> {
-    Ok(change == Change::Inserted
-        || tx
-            .execute(
-                "DELETE FROM history_only WHERE id=?1",
-                [event["message_id"].as_i64()],
-            )
+impl Change {
+    fn publish(&self) -> bool {
+        matches!(self, Self::Inserted | Self::Claimed)
+    }
+}
+
+// 在合并前从同一写事务领取历史行，权限和发布权共用这一次判定。
+// 仅推送和新匹配的回执别名可以领取；重复回执仍按原规则报冲突。
+fn claim_live(tx: &Connection, id: i64, source: Source, change: Change) -> Result<Change> {
+    let live = match source {
+        Source::Index => false,
+        Source::Push => true,
+        Source::Receipt => change == Change::Alias,
+    };
+    if live
+        && tx
+            .execute("DELETE FROM history_only WHERE id=?1", [id])
             .map_err(db_error)?
-            == 1)
+            == 1
+    {
+        return Ok(Change::Claimed);
+    }
+    Ok(change)
 }
 
 /// 本地已确认发送仍需返回稳定 ID，即使 QQ 回推已经发布过该消息。
@@ -187,14 +207,13 @@ pub fn record_sent(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    let (mut event, change) = insert_on(&tx, key, event, peer)?;
+    let (mut event, change) = insert_on(&tx, key, event, peer, Source::Receipt)?;
     if change == Change::Existing {
         return Ok(None);
     }
-    let publish = claim_live(&tx, &event, change)?;
     tx.commit().map_err(db_error)?;
     event["post_type"] = "message_sent".into();
-    Ok(Some((event, publish)))
+    Ok(Some((event, change.publish())))
 }
 
 // 私聊 NT 序号为零等同于缺失。回执和已存记录不一定经过当前解码器。
@@ -214,7 +233,46 @@ fn preserve_receipt_client(event: &mut Value, client: Option<u32>) {
     }
 }
 
-fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<(Value, Change)> {
+// 正文可以补全，权限只取首次实时发布的快照。未知时三个字段都要缺省。
+fn merge_group_sender(selected: &mut Value, other: &Value, take_permissions: bool) {
+    if selected["message_type"] != "group" {
+        return;
+    }
+    let other = &other["sender"];
+    let Some(sender) = selected.get_mut("sender").and_then(Value::as_object_mut) else {
+        if take_permissions && other.is_object() {
+            selected["sender"] = other.clone();
+        }
+        return;
+    };
+    for key in ["nickname", "card"] {
+        if sender
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+            && other[key].as_str().is_some_and(|s| !s.is_empty())
+        {
+            sender.insert(key.into(), other[key].clone());
+        }
+    }
+    if take_permissions {
+        for key in ["role", "is_admin", "is_owner"] {
+            if let Some(value) = other.get(key) {
+                sender.insert(key.into(), value.clone());
+            } else {
+                sender.remove(key);
+            }
+        }
+    }
+}
+
+fn insert_on(
+    tx: &Connection,
+    key: &str,
+    mut event: Value,
+    peer: i64,
+    source: Source,
+) -> Result<(Value, Change)> {
     normalize_private_nt(&mut event);
     let stored = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, String, Option<u32>)> {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -242,14 +300,18 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             "MESSAGE_IDENTITY_CONFLICT",
         )?;
         same_temporary_route(&old, &event)?;
+        let change = claim_live(tx, id, source, Change::Existing)?;
         // 历史与实时消息可以互补正文和身份字段，不能用缺失字段覆盖已知值。
         let richer_body = event["message"]
             .as_array()
             .is_some_and(|p| p.len() > old["message"].as_array().map_or(0, Vec::len));
         let mut merged = if richer_body {
+            merge_group_sender(&mut event, &old, change != Change::Claimed);
             event.take()
         } else {
-            old.clone()
+            let mut merged = old.clone();
+            merge_group_sender(&mut merged, &event, change == Change::Claimed);
+            merged
         };
         for key in [
             "sub_appid",
@@ -272,7 +334,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             .map_err(db_error)?;
         }
         merged["message_id"] = id.into();
-        return Ok((merged, Change::Existing));
+        return Ok((merged, change));
     }
     let private = event["message_type"] == "private";
     let sequence = event[if private {
@@ -298,7 +360,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             params![event["message_type"].as_str(),peer,event["time"].as_i64(),event["user_id"].as_i64(),sequence,event["message_random"].as_i64(),client],
             stored).optional().map_err(db_error)?;
         if let Some((id, raw, receipt_client)) = prior {
-            let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
+            let mut old: Value = serde_json::from_str(&raw).map_err(|_| Error {
                 code: "MESSAGE_INDEX_INVALID",
             })?;
             same_temporary_route(&old, &event)?;
@@ -308,6 +370,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                     || old["qq_message_uid"] == event["qq_message_uid"],
                 "MESSAGE_IDENTITY_CONFLICT",
             )?;
+            let change = claim_live(tx, id, source, Change::Alias)?;
             if let Some(id) = old.get("sub_appid") {
                 event["sub_appid"] = id.clone();
             }
@@ -321,10 +384,14 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                     event["message"] = old["message"].clone();
                     event["raw_message"] = old["raw_message"].clone();
                 }
-            } else if event["post_type"] == "message_sent" {
+            }
+            if event["post_type"] == "message_sent" {
+                merge_group_sender(&mut old, &event, change == Change::Claimed);
                 let client = event["client_sequence"].clone();
                 event = old;
                 event["client_sequence"] = client;
+            } else {
+                merge_group_sender(&mut event, &old, change != Change::Claimed);
             }
             if private {
                 event["nt_sequence"] = sequence.or(old_nt).into();
@@ -341,7 +408,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             )
             .map_err(db_error)?;
             event["message_id"] = id.into();
-            return Ok((event, Change::Alias));
+            return Ok((event, change));
         }
     }
     let count = tx
@@ -376,16 +443,20 @@ pub(crate) fn receive_with_timeout(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(ReceiveError::before_write)?;
-    let (mut event, change) = receive_on(&tx, owner, m)?;
-    let publish = claim_live(&tx, &event, change)?;
+    let (mut event, change) = receive_on(&tx, owner, m, Source::Push)?;
     tx.commit()
         .map_err(|e| ReceiveError::Unknown(db_error(e)))?;
     if event["user_id"] == event["self_id"] {
         event["post_type"] = "message_sent".into();
     }
-    Ok(publish.then_some(event))
+    Ok(change.publish().then_some(event))
 }
-fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<(Value, Change)> {
+fn receive_on(
+    conn: &Connection,
+    owner: &str,
+    m: &Message,
+    source: Source,
+) -> Result<(Value, Change)> {
     let owner_uin = owner.parse::<u32>().map_err(|_| Error {
         code: "ONEBOT_ID_UNRESOLVED",
     })?;
@@ -497,7 +568,7 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<(Value, Cha
         "{}:{peer}:{user}:{}:{}:{}",
         m.kind, m.message_id, m.sequence, m.time_seconds
     );
-    insert_on(conn, &key, event, peer)
+    insert_on(conn, &key, event, peer, source)
 }
 /// Convert quote previews recursively using each source conversation, never
 /// the outer forwarder as a substitute for an unknown private participant.
@@ -1018,7 +1089,7 @@ pub fn history_message(root: &Path, owner: &str, message: &Message) -> Result<Va
     Ok(result)
 }
 fn history_message_on(conn: &Connection, owner: &str, message: &Message) -> Result<Value> {
-    let (event, change) = receive_on(conn, owner, message)?;
+    let (event, change) = receive_on(conn, owner, message, Source::Index)?;
     if change == Change::Inserted {
         conn.execute(
             "INSERT INTO history_only(id) VALUES(?1)",

@@ -123,6 +123,90 @@ async fn demotion_ack_under_write_lock() {
     locked(notice(44, 0, content), "notice_type", "group_admin").await;
 }
 
+async fn message_after_demotion(disconnect: bool) {
+    let mut h = Harness::start().await;
+    let mut peer = h.online().await;
+    crate::messages::remember_identity(&h.account.root, "u_sender", 12345679).unwrap();
+    let (_, raw) = core::message::envelope(&message()).unwrap();
+    let mut old = core::message::decode(&raw.unwrap()).unwrap();
+    old.sender_role = Some("admin");
+    let history = crate::messages::history_message(&h.account.root, UIN, &old).unwrap();
+    assert_eq!(history["sender"]["role"], "admin");
+    let content = [u(1, GROUP.into()), b(4, b(1, b(1, "u_sender")))].concat();
+    peer.write_all(&response(sso::PUSH, 201, notice(44, 0, content), UIN))
+        .await
+        .unwrap();
+    ack(&mut peer).await;
+    let demotion = h.notices.recv().await.unwrap();
+    assert_eq!(demotion["notice_type"], "group_admin");
+    assert_eq!(demotion["sub_type"], "unset");
+
+    peer.write_all(&response(sso::PUSH, 202, message(), UIN))
+        .await
+        .unwrap();
+    let (mut acked, mut lookup, mut ranges) = (false, false, false);
+    for _ in 0..3 {
+        let (seq, cmd) = request(&mut peer).await;
+        match cmd.as_str() {
+            sso::ACK => acked = true,
+            core::contacts::ROBOT_RANGES => ranges = roster_reply(&mut peer, seq, &cmd).await,
+            core::contacts::MEMBERS => {
+                lookup = true;
+                if !disconnect {
+                    let user = b(1, [u(4, 12345679), b(2, "u_sender")].concat());
+                    let member = b(2, [user, u(107, 0)].concat());
+                    let body = b(4, [u(1, GROUP.into()), member].concat());
+                    peer.write_all(&response(&cmd, seq, body, UIN))
+                        .await
+                        .unwrap();
+                }
+            }
+            _ => panic!("非预期请求：{cmd}"),
+        }
+    }
+    assert!(acked && lookup && ranges);
+    if disconnect {
+        peer.shutdown().await.unwrap();
+    }
+    let event = h.notices.recv().await.unwrap();
+    assert_eq!(event["post_type"], "message");
+    assert_eq!(event["message_id"], history["message_id"]);
+    if disconnect {
+        assert_eq!(
+            h.notices.recv().await.unwrap()["notice_type"],
+            "bot_offline"
+        );
+    }
+    h.account.stop().await.unwrap();
+    assert!(h.notices.is_empty());
+    let id = event["message_id"].as_i64().unwrap();
+    let saved = crate::messages::get(&h.account.root, id).unwrap();
+    assert_eq!(saved["sender"], event["sender"]);
+    if disconnect {
+        for key in ["role", "is_admin", "is_owner"] {
+            assert!(event["sender"].get(key).is_none());
+        }
+    } else {
+        assert_eq!(event["sender"]["role"], "member");
+        assert_eq!(event["sender"]["is_admin"], false);
+        assert_eq!(event["sender"]["is_owner"], false);
+    }
+}
+
+#[tokio::test]
+async fn demotion_overrides_history_when_members_confirmed() {
+    timeout(Duration::from_secs(6), message_after_demotion(false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn demotion_clears_history_when_members_interrupted() {
+    timeout(Duration::from_secs(6), message_after_demotion(true))
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn friend_request_ack_under_write_lock() {
     let info = [b(5, "u_sender"), b(10, "本地申请")].concat();
