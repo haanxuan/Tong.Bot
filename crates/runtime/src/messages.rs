@@ -30,7 +30,7 @@ fn db_error(_: rusqlite::Error) -> Error {
     }
 }
 fn initialize(conn: &Connection) -> Result<()> {
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
@@ -89,6 +89,8 @@ fn initialize(conn: &Connection) -> Result<()> {
              peer,json_extract(event,'$.nt_sequence')) WHERE kind='private';",
     )
     .map_err(db_error)?;
+    tx.execute_batch(include_str!("messages/private_receipts.sql"))
+        .map_err(db_error)?;
     tx.pragma_update(None, "user_version", VERSION)
         .map_err(db_error)?;
     tx.commit().map_err(db_error)
@@ -168,18 +170,29 @@ fn normalize_private_nt(event: &mut Value) -> bool {
     zero
 }
 
+// 旧回执的推送别名可能仍含 NT 序号。换用更完整的正文时，不能连同错误序号一起换回去。
+fn preserve_receipt_client(event: &mut Value, client: Option<u32>) {
+    if let Some(client) = client {
+        event["message_seq"] = client.into();
+        event["client_sequence"] = client.into();
+    }
+}
+
 fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<(Value, Change)> {
     normalize_private_nt(&mut event);
-    let existing: Option<(i64, String)> = tx
+    let stored = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, String, Option<u32>)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    };
+    let existing = tx
         .prepare_cached(
-            "SELECT m.id,m.event FROM messages m WHERE m.identity=?1
+            "SELECT m.id,m.event,m.receipt_client FROM message_events m WHERE m.identity=?1
             OR m.id=(SELECT id FROM message_aliases WHERE identity=?1) LIMIT 1",
         )
         .map_err(db_error)?
-        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([key], stored)
         .optional()
         .map_err(db_error)?;
-    if let Some((id, raw)) = existing {
+    if let Some((id, raw, receipt_client)) = existing {
         let mut old: Value = serde_json::from_str(&raw).map_err(|_| Error {
             code: "MESSAGE_INDEX_INVALID",
         })?;
@@ -214,6 +227,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                 merged[key] = event[key].clone();
             }
         }
+        preserve_receipt_client(&mut merged, receipt_client);
         if normalized || merged != old {
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
@@ -238,16 +252,16 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
         && event["message_random"].as_u64().is_some_and(|n| n > 0)
     {
         // 私聊回推可能缺少 NT 序号；仅在一侧缺失时才比较双方的客户端序号。
-        let prior: Option<(i64,String)> = tx.query_row(
-            "SELECT id,event FROM messages WHERE kind=?1 AND peer=?2 AND timestamp=?3
+        let prior = tx.query_row(
+            "SELECT id,event,receipt_client FROM message_events WHERE kind=?1 AND peer=?2 AND timestamp=?3
              AND json_extract(event,'$.user_id')=?4
              AND json_extract(event,'$.message_random')=?6
              AND CASE WHEN kind='group' THEN json_extract(event,'$.message_seq')=?5
                       WHEN ?5 IS NOT NULL AND json_extract(event,'$.nt_sequence')>0 THEN json_extract(event,'$.nt_sequence')=?5
                       ELSE json_extract(event,'$.client_sequence')=?7 END ORDER BY id LIMIT 1",
             params![event["message_type"].as_str(),peer,event["time"].as_i64(),event["user_id"].as_i64(),sequence,event["message_random"].as_i64(),client],
-            |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
-        if let Some((id, raw)) = prior {
+            stored).optional().map_err(db_error)?;
+        if let Some((id, raw, receipt_client)) = prior {
             let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
                 code: "MESSAGE_INDEX_INVALID",
             })?;
@@ -278,6 +292,7 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             }
             if private {
                 event["nt_sequence"] = sequence.or(old_nt).into();
+                preserve_receipt_client(&mut event, receipt_client);
             }
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
@@ -861,7 +876,7 @@ pub fn uin_for(root: &Path, uid: &str) -> Result<Option<u32>> {
 pub fn get(root: &Path, id: i64) -> Result<Value> {
     let conn = open(root)?;
     let raw = conn
-        .query_row("SELECT event FROM messages WHERE id=?1", [id], |r| {
+        .query_row("SELECT event FROM message_events WHERE id=?1", [id], |r| {
             r.get::<_, String>(0)
         })
         .optional()
@@ -904,6 +919,18 @@ pub fn by_group_sequence(root: &Path, group: u32, sequence: u32) -> Result<Optio
         .map(|(id, raw)| event_json(raw, id).map(data))
         .transpose()
 }
+// 两支各自按会话和序号检索，合并后再限制两条，才能发现跨新旧记录的歧义。
+const PRIVATE_CLIENT_ANCHOR: &str = "
+    SELECT m.id,json_extract(m.event,'$.nt_sequence') FROM messages m
+    WHERE m.kind='private' AND m.peer=?1 AND json_extract(m.event,'$.message_seq')=?2
+      AND NOT EXISTS (SELECT 1 FROM legacy_private_receipts r WHERE r.id=m.id)
+    UNION ALL
+    SELECT m.id,json_extract(m.event,'$.nt_sequence') FROM legacy_private_receipts r
+    JOIN messages m ON m.id=r.id WHERE r.peer=?1 AND r.client_sequence=?2 LIMIT 2";
+const PRIVATE_NT_ANCHOR: &str = "
+    SELECT id,json_extract(event,'$.nt_sequence') FROM messages
+    WHERE kind='private' AND peer=?1 AND json_extract(event,'$.nt_sequence')=?2 LIMIT 2";
+
 /// 私聊的客户端序号不是 NT 漫游序号。仅接受当前账号与会话内唯一且完整的映射。
 pub fn private_history_anchor(
     root: &Path,
@@ -912,13 +939,12 @@ pub fn private_history_anchor(
     nt: bool,
 ) -> Result<(i64, u32)> {
     let conn = open(root)?;
-    let column = if nt { "nt_sequence" } else { "message_seq" };
-    let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT id,json_extract(event,'$.nt_sequence') FROM messages
-         WHERE kind='private' AND peer=?1 AND json_extract(event,'$.{column}')=?2 LIMIT 2"
-        ))
-        .map_err(db_error)?;
+    let sql = if nt {
+        PRIVATE_NT_ANCHOR
+    } else {
+        PRIVATE_CLIENT_ANCHOR
+    };
+    let mut stmt = conn.prepare_cached(sql).map_err(db_error)?;
     let mut rows = stmt.query(params![peer, sequence]).map_err(db_error)?;
     let row = rows.next().map_err(db_error)?.ok_or(Error {
         code: "HISTORY_SEQUENCE_NOT_FOUND",
@@ -1026,7 +1052,7 @@ pub fn history(
         ">= (?3,?4) ORDER BY timestamp,id"
     };
     let sql = format!(
-        "SELECT id,event FROM messages WHERE kind=?1 AND peer=?2 AND (timestamp,id) {ordering} LIMIT ?5"
+        "SELECT id,event FROM message_events WHERE kind=?1 AND peer=?2 AND (timestamp,id) {ordering} LIMIT ?5"
     );
     let mut stmt = conn.prepare(&sql).map_err(db_error)?;
     let rows = stmt

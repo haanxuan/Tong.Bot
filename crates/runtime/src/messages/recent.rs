@@ -11,7 +11,7 @@ fn recent_local_from(conn: &Connection, count: u32) -> Result<Vec<Value>> {
     // History pages can arrive in reverse order. Local IDs record insertion,
     // not message order; NT sequence (private) and QQ sequence (group) break
     // ties within one timestamp before falling back to the local index.
-    let mut query=conn.prepare("SELECT m.id,m.kind,m.peer,m.event FROM latest_messages l JOIN messages m ON m.id=l.id ORDER BY l.timestamp DESC,l.id DESC LIMIT ?1").map_err(db_error)?;
+    let mut query=conn.prepare("SELECT m.id,m.kind,m.peer,m.event FROM latest_messages l JOIN message_events m ON m.id=l.id ORDER BY l.timestamp DESC,l.id DESC LIMIT ?1").map_err(db_error)?;
     let rows = query
         .query_map([count], |r| {
             Ok((

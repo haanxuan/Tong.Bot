@@ -175,6 +175,55 @@ pub async fn run<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_anchors_seek_both_sequence_keys_without_scanning_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp.path().join(".private")).unwrap();
+        // 在同一会话内放入足够多的记录，避免只查到 peer 前缀也能通过。
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO messages SELECT i,i,'private',42,100,
+                 json_object('message_seq',i,'nt_sequence',i+1000) FROM n;
+             INSERT INTO legacy_private_receipts SELECT id,peer,id+2000 FROM messages;",
+        )
+        .unwrap();
+        for (sql, index, hit) in [
+            (PRIVATE_CLIENT_ANCHOR, "messages_private_sequence", 2512),
+            (PRIVATE_NT_ANCHOR, "messages_private_nt", 1512),
+        ] {
+            let plan = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([42, hit], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains(index), "{plan}");
+            if sql == PRIVATE_CLIENT_ANCHOR {
+                assert!(plan.contains("legacy_private_sequence"), "{plan}");
+            }
+            assert!(
+                !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+            for (key, expected) in [(hit, Some(512)), (512, None)] {
+                let mut stmt = db.prepare(sql).unwrap();
+                let id = stmt
+                    .query_row([42, key], |r| r.get::<_, i64>(0))
+                    .optional()
+                    .unwrap();
+                assert_eq!(id, expected);
+                assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+                assert!(
+                    stmt.get_status(rusqlite::StatementStatus::VmStep) < 100,
+                    "{plan}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn idle_pool_is_small_and_expiry_preserves_committed_data() {
         let temp = tempfile::tempdir().unwrap();

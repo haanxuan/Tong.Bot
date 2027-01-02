@@ -26,7 +26,7 @@ fn schema_version(conn: &Connection) -> u32 {
 fn lookup_plans_seek_both_keys_without_scanning_or_sorting_history() {
     let (_temp, root, _owner) = fixture();
     let mut conn = Connection::open(root.join("messages.sqlite")).unwrap();
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
     {
         let tx = conn.transaction().unwrap();
         for seq in 1..=512 {
@@ -103,7 +103,7 @@ fn version_one_migration_preserves_ids_and_does_not_rerun_latest_backfill() {
         CREATE TRIGGER forbid_latest_backfill BEFORE INSERT ON latest_messages BEGIN SELECT RAISE(ABORT,'unexpected backfill'); END;").unwrap();
     owner.close_idle();
     assert_eq!(messages::get(&root, id).unwrap(), before);
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
     assert_eq!(
         conn.query_row(
             "SELECT id FROM latest_messages WHERE kind='group' AND peer=9",
@@ -120,7 +120,7 @@ fn version_one_migration_preserves_ids_and_does_not_rerun_latest_backfill() {
     // Reopening a migrated database performs no DDL/backfill either.
     owner.close_idle();
     assert_eq!(messages::get(&root, id).unwrap(), before);
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn version_zero_migration_backfills_latest_and_adds_lookup_indexes() {
         messages::recent_local(&root, 10).unwrap()[0]["lastestMsg"]["message_id"],
         77
     );
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('messages_group_sequence','messages_observed_user')", [], |r| r.get::<_, u32>(0)).unwrap(), 2);
 }
 
@@ -184,7 +184,7 @@ fn failed_index_migration_rolls_back_all_indexes_and_can_be_retried() {
     )
     .unwrap();
     assert_eq!(messages::get(&root, 1).unwrap()["message_id"], 1);
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
 }
 
 #[test]
@@ -376,7 +376,7 @@ fn version_two_migration_is_atomic_and_keeps_observed_contact_order() {
     assert_eq!(count(), 0);
     conn.execute_batch("DROP TABLE media_md5_kind").unwrap();
     assert_eq!(messages::uid_for(&root, 42).unwrap(), "u_one");
-    assert_eq!(schema_version(&conn), 4);
+    assert_eq!(schema_version(&conn), 5);
     assert_eq!(count(), 3);
     assert_eq!(
         messages::observed(&root, "member", 9, 42).unwrap()["nickname"],

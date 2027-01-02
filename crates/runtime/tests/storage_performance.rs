@@ -68,7 +68,7 @@ fn migration_and_triggers_match_history_order_after_update_delete_and_rollback()
         messages::recent_local(&root, 10).unwrap()[0]["lastestMsg"]["message_id"],
         1
     );
-    let plan: Vec<String>=conn.prepare("EXPLAIN QUERY PLAN SELECT m.id,m.event FROM latest_messages l JOIN messages m ON m.id=l.id ORDER BY l.timestamp DESC,l.id DESC LIMIT 10").unwrap().query_map([],|r|r.get(3)).unwrap().map(Result::unwrap).collect();
+    let plan: Vec<String>=conn.prepare("EXPLAIN QUERY PLAN SELECT m.id,m.kind,m.peer,m.event FROM latest_messages l JOIN message_events m ON m.id=l.id ORDER BY l.timestamp DESC,l.id DESC LIMIT 10").unwrap().query_map([],|r|r.get(3)).unwrap().map(Result::unwrap).collect();
     assert!(
         plan.iter().any(|s| s.contains("latest_messages_time")),
         "{plan:?}"

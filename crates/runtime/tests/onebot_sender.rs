@@ -272,6 +272,19 @@ fn sent_receipt_history_and_device_push_publish_only_once_in_any_order() {
             let saved = messages::get(&root, 1).unwrap();
             assert_eq!(saved["client_sequence"], sent["client_sequence"]);
             assert_eq!(saved["nt_sequence"], sent["nt_sequence"]);
+            if private {
+                assert_eq!(events[0]["message_seq"], 22, "{order}");
+                assert_eq!(saved["message_seq"], 22, "{order}");
+                let anchor =
+                    |seq, nt| messages::private_history_anchor(&root, SENDER as u32, seq, nt);
+                assert_eq!(anchor(22, false).unwrap(), (1, 333), "{order}");
+                assert_eq!(anchor(333, true).unwrap(), (1, 333), "{order}");
+                assert_eq!(
+                    anchor(333, false).unwrap_err().code,
+                    "HISTORY_SEQUENCE_NOT_FOUND",
+                    "{order}"
+                );
+            }
         }
     }
 }

@@ -26,7 +26,7 @@ async fn monitoring_legacy_and_missing_databases_never_creates_migrates_or_prune
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        4
+        5
     );
     monitor.remove(id).await;
     assert!(!monitor.0.lock().await.contains_key(&id));
